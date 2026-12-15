@@ -801,9 +801,8 @@ def generate_player_card_html(
     vice_id: int,
     chip: str,
     locked_ids: list = None,
-    liked_team_ids: list = None,
 ) -> str:
-    """การ์ดนักเตะบนผังสนามพร้อมข้อมูลคู่แข่ง, FDR, สัญลักษณ์ Lock/ทีมชอบ และ xP"""
+    """การ์ดนักเตะบนผังสนามพร้อมข้อมูลคู่แข่ง, FDR, สัญลักษณ์ Lock และ xP"""
     badge_html = ""
     if p["id"] == captain_id:
         label = "TC" if chip == "TC" else "C"
@@ -823,10 +822,6 @@ def generate_player_card_html(
     if locked_ids and p["id"] in locked_ids:
         left_badges.append(
             '<span class="fpl-card-badge" style="background:#1D4ED8; color:#DBEAFE; font-weight:700; border-radius:4px;">LOCK</span>'
-        )
-    elif liked_team_ids and p.get("team_id") in liked_team_ids:
-        left_badges.append(
-            '<span class="fpl-card-badge" style="background:#065F46; color:#6EE7B7; font-weight:700; border-radius:4px;">FAV</span>'
         )
 
     if p.get("is_dgw", {}).get(gw, False):
@@ -865,7 +860,7 @@ def generate_player_card_html(
     )
 
 
-def render_pitch_view(plan: dict, locked_ids: list = None, liked_team_ids: list = None):
+def render_pitch_view(plan: dict, locked_ids: list = None):
     gw = plan["gw"]
     chip = plan["chip"]
     cap_id = plan["captain"]["id"]
@@ -887,7 +882,7 @@ def render_pitch_view(plan: dict, locked_ids: list = None, liked_team_ids: list 
         if not row_players:
             return ""
         cards = "".join([
-            generate_player_card_html(p, gw, cap_id, vice_id, chip, locked_ids, liked_team_ids)
+            generate_player_card_html(p, gw, cap_id, vice_id, chip, locked_ids)
             for p in row_players
         ])
         return f'<div class="fpl-pitch-row">{cards}</div>'
@@ -913,7 +908,7 @@ def render_pitch_view(plan: dict, locked_ids: list = None, liked_team_ids: list 
         bench_cards = "".join([
             f'<div class="fpl-bench-slot">'
             f'<span style="color:#94A3B8; font-size:10px; font-weight:600; margin-bottom:4px;">{label}</span>'
-            f'{generate_player_card_html(p, gw, cap_id, vice_id, chip, locked_ids, liked_team_ids)}'
+            f'{generate_player_card_html(p, gw, cap_id, vice_id, chip, locked_ids)}'
             f'</div>'
             for label, p in zip(bench_labels, bench)
         ])

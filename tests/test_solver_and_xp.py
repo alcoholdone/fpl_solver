@@ -1,4 +1,5 @@
 import math
+import random
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -14,7 +15,13 @@ from fpl_api import (
     fetch_minileague_eo,
     fetch_user_chips_status,
 )
-from optimizer import _build_mip_solver, solve_multi_period_fpl, solve_multi_period_fpl_alternatives
+from optimizer import (
+    _build_mip_solver,
+    apply_xp_noise,
+    run_sensitivity_analysis,
+    solve_multi_period_fpl,
+    solve_multi_period_fpl_alternatives,
+)
 
 
 def _make_player(
@@ -53,14 +60,6 @@ def _make_player(
         "fixtures": {gw: f"vs T99 (H) [FDR 2]" for gw in gws},
         "is_dgw": {gw: False for gw in gws},
         "is_bgw": {gw: False for gw in gws},
-        "price_trend": {
-            "net_transfers": 0,
-            "transfers_in": 0,
-            "transfers_out": 0,
-            "ownership_pct": 10.0,
-            "progress_pct": 0.0,
-            "status": "➖ คงที่",
-        },
         "in_initial_team": in_team,
     }
 
@@ -244,38 +243,15 @@ class TestFplRulesAndXp(unittest.TestCase):
 
 
 class TestOptimizerPreferencesAndRealism(unittest.TestCase):
-    def test_liked_team_pulls_player_and_never_infeasible(self):
+    def test_banned_player_never_bought_and_owned_phased_out(self):
         players, my_ids = _build_base_universe()
         chips = {"TC": False, "BB": False, "WC": False, "FH": False}
 
-        # ขอทีมที่ชอบ 3 ทีม (15, 16, 17) แม้มีแค่ 1 FT และห้ามติดลบ (max_hits_per_gw=0) ก็ต้องไม่ Infeasible
-        plans = solve_multi_period_fpl(
-            players,
-            my_ids,
-            bank=2.0,
-            initial_ft=1,
-            target_gws=[10, 11, 12],
-            chips_available=chips,
-            enable_chips=False,
-            max_hits_per_gw=0,
-            liked_team_ids=[15, 16, 17],
-            min_per_liked_team=1,
-        )
-        self.assertEqual(len(plans), 3)
-        final_squad = plans[-1]["starters"] + plans[-1]["bench"]
-        final_teams = {p["team_id"] for p in final_squad}
-        # ตลอด 3 สัปดาห์ มีอย่างน้อย 3 FT ต้องดึงครบทั้ง 3 ทีมที่ชอบได้
-        self.assertTrue({15, 16, 17}.issubset(final_teams))
-
-    def test_banned_team_never_bought_and_owned_phased_out(self):
-        players, my_ids = _build_base_universe()
-        chips = {"TC": False, "BB": False, "WC": False, "FH": False}
-
-        # ทีม 6 มีอยู่ใน squad เดิม 2 คน (DEF id=6 และ FWD id=14), ทีม 12 ไม่อยู่ใน squad แต่แต้มสูงกว่า
+        # id=14 อยู่ใน squad เดิม, id=26 (ทีม 12) ไม่อยู่ใน squad แต่แต้มสูงมากและถูกแบน
         for p in players:
-            if p["team_id"] == 12:
+            if p["id"] == 26:
                 for gw in p["xp_by_gw"]:
-                    p["xp_by_gw"][gw] = 9.0  # จูงใจมากแต่ถูกแบน
+                    p["xp_by_gw"][gw] = 9.0
 
         plans = solve_multi_period_fpl(
             players,
@@ -286,16 +262,16 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
             chips_available=chips,
             enable_chips=False,
             max_hits_per_gw=0,
-            banned_team_ids=[6, 12],
+            banned_player_ids=[14, 26],
         )
-        # ทีม 12 ต้องไม่ถูกซื้อเข้ามาเลยสักสัปดาห์
+        # id=26 ต้องไม่ถูกซื้อเข้ามาเลยสักสัปดาห์
         for pl in plans:
             sq = pl["starters"] + pl["bench"]
-            self.assertFalse(any(p["team_id"] == 12 for p in sq))
+            self.assertFalse(any(p["id"] == 26 for p in sq))
 
-        # ทีม 6 ทั้ง 2 คนในทีมเดิมต้องถูกขายออกหมดภายใน horizon
+        # id=14 ในทีมเดิมต้องถูกขายออกหมดภายใน horizon
         last_sq = plans[-1]["starters"] + plans[-1]["bench"]
-        self.assertFalse(any(p["team_id"] == 6 for p in last_sq))
+        self.assertFalse(any(p["id"] == 14 for p in last_sq))
 
     def test_owned_unavailable_player_does_not_crash_and_sells(self):
         players, my_ids = _build_base_universe()
@@ -323,7 +299,7 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
 
     def test_ft_roll_value_avoids_tiny_upgrade(self):
         players, my_ids = _build_base_universe(gws=(10, 11))
-        # ทำให้ตลาดดีกว่าทีมเดิมแค่ +0.2 xP ต่อสัปดาห์ (2 สัปดาห์ = +0.4 xP < FT_ROLL_VALUE 1.5)
+        # ทำให้ตลาดดีกว่าทีมเดิมแค่ +0.2 xP ต่อสัปดาห์ (น้อยกว่ามูลค่าเก็บ FT)
         for p in players:
             if p["in_initial_team"] == 0:
                 base_xp = 3.7 if p["pos_id"] == 1 else (4.2 if p["pos_id"] == 2 else (4.7 if p["pos_id"] == 3 else 5.2))
@@ -377,9 +353,9 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
         self.assertEqual(wc_plans[0]["chip"], "WC")
         self.assertEqual(wc_plans[1]["ft_available"], 3)
 
-    def test_player_lock_and_ban_combined_with_team_preferences(self):
+    def test_player_lock_and_ban_respected(self):
         players, my_ids = _build_base_universe(gws=(10, 11, 12))
-        # Lock ผู้เล่น id=20 (team 11, DEF) และ Ban ผู้เล่น id=19 (team 11, GKP) พร้อมชอบทีม 15
+        # Lock ผู้เล่น id=20 (team 11, DEF) และ Ban ผู้เล่น id=19 (team 10, FWD)
         plans = solve_multi_period_fpl(
             players,
             my_ids,
@@ -390,15 +366,11 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
             enable_chips=False,
             locked_player_ids=[20],
             banned_player_ids=[19],
-            liked_team_ids=[15],
-            banned_team_ids=[12],
             max_hits_per_gw=0,
         )
         gw1_ids = {p["id"] for p in plans[0]["starters"] + plans[0]["bench"]}
         self.assertIn(20, gw1_ids)
         self.assertNotIn(19, gw1_ids)
-        self.assertFalse(any(p["team_id"] == 12 for p in plans[0]["starters"] + plans[0]["bench"]))
-        self.assertTrue(any(p["team_id"] == 15 for p in plans[-1]["starters"] + plans[-1]["bench"]))
 
     def test_captain_vs_own_def_conflict_prefers_non_conflicting_starter(self):
         players, my_ids = _build_base_universe(gws=(10,))
@@ -470,6 +442,9 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
 
     def test_all_plans_never_exceed_three_per_team(self):
         players, my_ids = _build_base_universe(gws=(10, 11, 12))
+        for p in players:
+            if p["team_id"] == 15:
+                p["xp_by_gw"] = {10: 12.0, 11: 12.0, 12: 12.0}
         plans = solve_multi_period_fpl(
             players,
             my_ids,
@@ -478,8 +453,6 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
             target_gws=[10, 11, 12],
             chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
             enable_chips=False,
-            liked_team_ids=[15],
-            min_per_liked_team=3,
             max_hits_per_gw=1,
         )
         for pl in plans:
@@ -736,6 +709,120 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
             num_alternatives=3,
         )
         self.assertEqual(len(alts), 1)
+
+    def test_apply_xp_noise_preserves_zeros_and_does_not_mutate(self):
+        players = [
+            _make_player(1, 3, 1, 6.0, xp=0.0, xmins=0.0, gws=(10, 11)),
+            _make_player(2, 3, 2, 7.5, xp=6.0, xmins=85.0, gws=(10, 11)),
+        ]
+        orig_xp = dict(players[1]["xp_by_gw"])
+
+        noisy_a = apply_xp_noise(players, [10, 11], random.Random(123), noise_strength=1.0)
+        noisy_b = apply_xp_noise(players, [10, 11], random.Random(123), noise_strength=1.0)
+
+        # ต้นฉบับต้องไม่ถูกแก้ไข และค่า 0.0 ต้องยังคงเป็น 0.0 เสมอ
+        self.assertEqual(players[1]["xp_by_gw"], orig_xp)
+        self.assertEqual(noisy_a[0]["xp_by_gw"], {10: 0.0, 11: 0.0})
+        self.assertGreaterEqual(noisy_a[1]["xp_by_gw"][10], 0.0)
+        self.assertGreaterEqual(noisy_a[1]["xp_by_gw"][11], 0.0)
+        self.assertEqual(noisy_a[1]["xp_by_gw"], noisy_b[1]["xp_by_gw"])
+
+    def test_run_sensitivity_analysis_returns_robust_move_and_captain_stats(self):
+        players, my_ids = _build_base_universe(gws=(10,))
+        for p in players:
+            if p["id"] == 8:
+                p["xp_by_gw"] = {10: 1.0}
+            elif p["id"] == 18:
+                p["xp_by_gw"] = {10: 14.0}
+                p["xmins"] = 90.0
+                p["xmins_by_gw"] = {10: 90.0}
+            elif p["in_initial_team"] == 0:
+                p["xp_by_gw"] = {10: 0.0}
+
+        progress_events = []
+        res = run_sensitivity_analysis(
+            players=players,
+            my_player_ids=my_ids,
+            bank=2.0,
+            initial_ft=1,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+            num_runs=5,
+            noise_strength=1.0,
+            seed=7,
+            progress_callback=lambda done, total: progress_events.append((done, total)),
+        )
+        self.assertEqual(res["num_runs"], 5)
+        self.assertEqual(res["successful_runs"], 5)
+        self.assertEqual(len(progress_events), 5)
+        self.assertEqual(res["top_moves"][0]["pct"], 100.0)
+        self.assertEqual(res["top_buys"][0]["player"], "P18 (T10)")
+        self.assertEqual(res["top_captains"][0]["captain"], "P18 (T10)")
+        self.assertTrue(len(res["squad_psb"]) >= 15)
+
+    def test_no_transfer_last_gws_blocks_horizon_end_transfer(self):
+        players, my_ids = _build_base_universe(gws=(10, 11, 12))
+        for p in players:
+            if p["id"] == 18:
+                # แต้มสูงมากเฉพาะ GW12 (สัปดาห์สุดท้ายของ Horizon)
+                p["xp_by_gw"] = {10: 0.0, 11: 0.0, 12: 20.0}
+            elif p["in_initial_team"] == 0:
+                p["xp_by_gw"] = {10: 0.0, 11: 0.0, 12: 0.0}
+
+        plans_blocked = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=2.0,
+            initial_ft=1,
+            target_gws=[10, 11, 12],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+            no_transfer_last_gws=1,
+        )
+        self.assertEqual(len(plans_blocked[2]["transfers_in"]), 0)
+
+        plans_allowed = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=2.0,
+            initial_ft=1,
+            target_gws=[10, 11, 12],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+            no_transfer_last_gws=0,
+        )
+        self.assertGreaterEqual(len(plans_allowed[2]["transfers_in"]), 1)
+
+    def test_free_hit_budget_uses_sell_price_for_retained_profit_player(self):
+        players, my_ids = _build_base_universe(gws=(10,))
+        for p in players:
+            if p["id"] == 8:
+                # ถืออยู่แล้ว: sell_price=6.0, buy_price=6.5 -> เก็บไว้ในทีม FH ต้องคิดต้นทุนเพียง 6.0
+                p["sell_price"] = 6.0
+                p["buy_price"] = 6.5
+                p["xp_by_gw"] = {10: 20.0}
+            elif p["in_initial_team"] == 0:
+                p["xp_by_gw"] = {10: 0.0}
+
+        plans = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=0.0,
+            initial_ft=1,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": True},
+            enable_chips=True,
+            allowed_chips=["FH"],
+            forced_chip="FH",
+            max_hits_per_gw=0,
+        )
+        fh_ids = {p["id"] for p in plans[0]["starters"] + plans[0]["bench"]}
+        self.assertIn(8, fh_ids)
+        self.assertAlmostEqual(plans[0]["bank_remaining"], 0.0, places=2)
 
 
 if __name__ == "__main__":

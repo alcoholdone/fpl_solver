@@ -83,8 +83,6 @@ def calculate_player_custom_xp(
     attack_mult: float,
     cs_prob: float,
     expected_gc: float,
-    xg_weight: float = 1.0,
-    cs_weight: float = 1.0,
 ) -> float:
     """คำนวณแต้มคาดหวัง (xP) พร้อม Elite Finisher Boost, Recent Form และ High-Ceiling BPS"""
     if xmins <= 0.0:
@@ -149,12 +147,12 @@ def calculate_player_custom_xp(
     total_xg90 = blended_xg90 + pen_xg_boost + fk_xg_boost
     total_xa90 = xa90 + corner_xa_boost
 
-    match_xg = total_xg90 * mins_ratio * attack_mult * xg_weight * finisher_boost * form_multiplier
-    match_xa = total_xa90 * mins_ratio * attack_mult * xg_weight * form_multiplier
+    match_xg = total_xg90 * mins_ratio * attack_mult * finisher_boost * form_multiplier
+    match_xa = total_xa90 * mins_ratio * attack_mult * form_multiplier
     attacking_xp = (match_xg * GOAL_POINTS[pos_id]) + (match_xa * 3.0)
 
     # Clean Sheet Points
-    match_cs_prob = min(0.95, cs_prob * p_play_60 * cs_weight)
+    match_cs_prob = min(0.95, cs_prob * p_play_60)
     clean_sheet_xp = match_cs_prob * CS_POINTS[pos_id]
 
     # Exact Poisson Goals Conceded Penalty (เสียทุก 2 ประตูจึงโดน -1 แต้ม)
@@ -349,53 +347,13 @@ def calculate_xmins(
     return xmins, risk
 
 
-# ==========================================
-# 2. MARKET PRICE PREDICTOR ENGINE
-# ==========================================
-def calculate_price_trend(el: dict, total_managers: int) -> dict:
-    """คำนวณ Net Transfers พร้อมป้องกันตัวหารเป็น 0"""
-    tin = el.get("transfers_in_event", 0)
-    tout = el.get("transfers_out_event", 0)
-    net_transfers = tin - tout
-    ownership_pct = float(el.get("selected_by_percent") or 0.0)
-    ownership_count = max(2000, int(total_managers * (ownership_pct / 100.0)))
-
-    rise_threshold = max(35000, int(ownership_count * 0.065))
-    fall_threshold = max(25000, int(ownership_count * 0.055))
-
-    if net_transfers > 0:
-        progress = round((net_transfers / max(1, rise_threshold)) * 100.0, 1)
-    else:
-        progress = round((net_transfers / max(1, fall_threshold)) * 100.0, 1)
-
-    if progress >= 95.0:
-        status = "🚀 เสี่ยงขึ้นคืนนี้"
-    elif progress >= 55.0:
-        status = "📈 ขาขึ้นแรง"
-    elif progress <= -95.0:
-        status = "🔻 เสี่ยงตกคืนนี้"
-    elif progress <= -55.0:
-        status = "📉 ขาลงแรง"
-    else:
-        status = "➖ คงที่"
-
-    return {
-        "net_transfers": net_transfers,
-        "transfers_in": tin,
-        "transfers_out": tout,
-        "ownership_pct": ownership_pct,
-        "progress_pct": progress,
-        "status": status,
-    }
-
-
 class FPLGameUpdatingError(Exception):
     """Exception เมื่อเซิร์ฟเวอร์ FPL ปิดปรับปรุงระหว่างการแข่งขันจริง (The game is being updated)"""
     pass
 
 
 # ==========================================
-# 3. DATA PIPELINE & API CALLS
+# 2. DATA PIPELINE & API CALLS
 # ==========================================
 def fpl_get(url: str, params: dict = None, timeout: int = 10):
     """
@@ -506,16 +464,13 @@ def fetch_user_chips_status(team_id: int, target_gw: int, history_res: dict = No
         return {"TC": True, "BB": True, "WC": True, "FH": False}
 
 
-def fetch_fpl_global_market(
-    xg_weight: float = 1.0, cs_weight: float = 1.0, horizon_weeks: int = HORIZON_WEEKS
-) -> dict:
+def fetch_fpl_global_market(horizon_weeks: int = HORIZON_WEEKS) -> dict:
     """
     ดึงข้อมูลกลางของทั้งลีก (Market Data) ได้แก่ Bootstrap, Fixtures, ค่าพลังทีม และคำนวณ Custom xP ทุกตัว
     แคชร่วมกันระดับ Global เพื่อป้องกัน FPL API Rate Limit (429) เมื่อมีผู้ใช้หลายคน
     """
     print("[1/2] กำลังดึงข้อมูลกลางตลาดนักเตะและโปรแกรมแข่งขันจาก FPL API...")
     bootstrap = fpl_get(f"{BASE_URL}/bootstrap-static/").json()
-    total_managers = bootstrap.get("total_players", 10_500_000)
 
     next_event = next((e for e in bootstrap["events"] if e.get("is_next")), None)
     if next_event:
@@ -595,7 +550,6 @@ def fetch_fpl_global_market(
         pid = el["id"]
         buy_price = el["now_cost"] / 10.0
         t_played = teams_played.get(el["team"], pick_gw)
-        price_trend = calculate_price_trend(el, total_managers)
 
         xmins_by_gw = {}
         risk_by_gw = {}
@@ -642,8 +596,6 @@ def fetch_fpl_global_market(
                         attack_mult=att_mult,
                         cs_prob=cs_p,
                         expected_gc=exp_gc,
-                        xg_weight=xg_weight,
-                        cs_weight=cs_weight,
                     )
                     labels.append(m["label"])
 
@@ -679,7 +631,6 @@ def fetch_fpl_global_market(
             "opponents_by_gw": opponents_by_gw,
             "is_dgw": is_dgw_by_gw,
             "is_bgw": is_bgw_by_gw,
-            "price_trend": price_trend,
             "in_initial_team": 0,
         })
 
@@ -837,16 +788,8 @@ def fetch_fpl_user_squad(team_id: int, global_market: dict) -> tuple:
     )
 
 
-def fetch_fpl_data_multi(
-    team_id: int, xg_weight: float = 1.0, cs_weight: float = 1.0, horizon_weeks: int = HORIZON_WEEKS
-):
-    """ฟังก์ชันรวมสำหรับ backward-compatibility"""
-    market = fetch_fpl_global_market(xg_weight, cs_weight, horizon_weeks)
-    return fetch_fpl_user_squad(team_id, market)
-
-
 # ==========================================
-# 4. MINI-LEAGUE & EO ANALYSIS ENGINE
+# 3. MINI-LEAGUE & EO ANALYSIS ENGINE
 # ==========================================
 def fetch_minileague_eo(league_id: int, pick_gw: int, max_managers: int = 25):
     """วิเคราะห์ไลน์อัปคู่แข่งและคำนวณ EO จริง"""

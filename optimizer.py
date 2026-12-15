@@ -1,3 +1,6 @@
+from collections import Counter
+import random
+
 import pulp
 from config import (
     HORIZON_WEEKS,
@@ -7,7 +10,6 @@ from config import (
     MAX_PLAYERS_PER_TEAM,
     TOTAL_SQUAD_SIZE,
     STARTING_XI_SIZE,
-    FT_ROLL_VALUE,
     ITB_VALUE,
     FT_VALUE_BY_STATE,
     FT_USE_PENALTY,
@@ -44,14 +46,10 @@ def filter_candidate_pool(
     my_player_ids: list,
     locked_player_ids: list = None,
     banned_player_ids: list = None,
-    liked_team_ids: list = None,
-    banned_team_ids: list = None,
     max_per_pos: tuple = (12, 35, 45, 25),
 ) -> list:
     locked_set = set(locked_player_ids or [])
     banned_set = set(banned_player_ids or []) - locked_set
-    liked_team_set = set(liked_team_ids or [])
-    banned_team_set = set(banned_team_ids or []) - liked_team_set
     my_set = set(my_player_ids)
 
     # ผู้เล่นในทีมปัจจุบันและผู้เล่นที่ถูก Lock ต้องอยู่ใน Candidate Pool เสมอ 100%
@@ -59,13 +57,12 @@ def filter_candidate_pool(
     must_ids = {p["id"] for p in must_include}
 
     candidates_by_pos = {1: [], 2: [], 3: [], 4: []}
-    candidates_by_liked_team = {tid: [] for tid in liked_team_set}
 
     for p in players:
         if p["id"] in must_ids:
             continue
-        # ตัดผู้เล่นที่ถูกแบนและทีมที่ถูกแบนออกก่อนจัดอันดับ Candidate Pool
-        if p["id"] in banned_set or p.get("team_id") in banned_team_set:
+        # ตัดผู้เล่นที่ถูกแบนออกก่อนจัดอันดับ Candidate Pool
+        if p["id"] in banned_set:
             continue
         # ตัดตัวที่เจ็บยาว/ไม่พร้อมลงสนาม และไม่มีโอกาสได้แต้มออก
         if p.get("status") in ["u", "i"] and p.get("xmins", 0) < 15.0:
@@ -74,8 +71,6 @@ def filter_candidate_pool(
         pos = p.get("pos_id", 3)
         if pos in candidates_by_pos:
             candidates_by_pos[pos].append(p)
-        if p.get("team_id") in candidates_by_liked_team:
-            candidates_by_liked_team[p["team_id"]].append(p)
 
     selected_map = {p["id"]: p for p in must_include}
     pos_limits = {1: max_per_pos[0], 2: max_per_pos[1], 3: max_per_pos[2], 4: max_per_pos[3]}
@@ -101,12 +96,6 @@ def filter_candidate_pool(
         for b in budget_options:
             selected_map[b["id"]] = b
 
-    # การันตีตัวเลือกตัวท็อปจากแต่ละทีมที่ชอบ (Top 8 ต่อทีม)
-    for _tid, tcands in candidates_by_liked_team.items():
-        tcands.sort(key=_score_key, reverse=True)
-        for p in tcands[:8]:
-            selected_map[p["id"]] = p
-
     return list(selected_map.values())
 
 
@@ -124,9 +113,7 @@ def solve_multi_period_fpl(
     max_hits_per_gw: int = None,
     allowed_chips: list = None,
     forced_chip: str = None,
-    liked_team_ids: list = None,
-    banned_team_ids: list = None,
-    min_per_liked_team: int = 1,
+    no_transfer_last_gws: int = 0,
 ):
     """คำนวณแผนที่ดีที่สุดเพียง 1 แผน (คง signature เดิมเพื่อ backward-compatibility)"""
     alternatives = solve_multi_period_fpl_alternatives(
@@ -143,9 +130,7 @@ def solve_multi_period_fpl(
         max_hits_per_gw=max_hits_per_gw,
         allowed_chips=allowed_chips,
         forced_chip=forced_chip,
-        liked_team_ids=liked_team_ids,
-        banned_team_ids=banned_team_ids,
-        min_per_liked_team=min_per_liked_team,
+        no_transfer_last_gws=no_transfer_last_gws,
         num_alternatives=1,
     )
     return alternatives[0]["plans"]
@@ -165,14 +150,12 @@ def solve_multi_period_fpl_alternatives(
     max_hits_per_gw: int = None,
     allowed_chips: list = None,
     forced_chip: str = None,
-    liked_team_ids: list = None,
-    banned_team_ids: list = None,
-    min_per_liked_team: int = 1,
+    no_transfer_last_gws: int = 0,
     num_alternatives: int = 1,
+    gap_rel: float = 0.01,
+    time_limit: int = 20,
 ) -> list[dict]:
     locked_ids = set(locked_player_ids or [])
-    liked_team_set = set(liked_team_ids or [])
-    banned_team_set = set(banned_team_ids or []) - liked_team_set
     my_set = set(my_player_ids)
 
     filtered_players = filter_candidate_pool(
@@ -180,8 +163,6 @@ def solve_multi_period_fpl_alternatives(
         my_player_ids,
         locked_player_ids=locked_ids,
         banned_player_ids=banned_player_ids,
-        liked_team_ids=liked_team_set,
-        banned_team_ids=banned_team_set,
     )
     print(f"[4/4] กำลังประมวลผล Multi-GW (Pool: {len(filtered_players)} คน | DGW Trigger: Active)...")
 
@@ -206,14 +187,9 @@ def solve_multi_period_fpl_alternatives(
                     f"ไม่สามารถ Lock ตำแหน่ง {pos_names[pid_pos]} เกินโควตา {pos_quotas_lock[pid_pos]} คนได้"
                 )
 
-    effective_banned_ids = (
-        set(banned_player_ids or [])
-        | {p["id"] for p in filtered_players if p.get("team_id") in banned_team_set}
-    ) - locked_ids
+    effective_banned_ids = set(banned_player_ids or []) - locked_ids
     non_owned_banned_ids = {pid for pid in effective_banned_ids if pid not in my_set}
     owned_banned_ids = {pid for pid in effective_banned_ids if pid in my_set}
-
-    min_liked = max(1, min(MAX_PLAYERS_PER_TEAM, int(min_per_liked_team or 1)))
 
     prob = pulp.LpProblem("FPL_Multi_Week_Planner", pulp.LpMaximize)
 
@@ -257,14 +233,6 @@ def solve_multi_period_fpl_alternatives(
         if pid in price_modified_ids:
             return tout_reg_vars[(pid, gw)] + tout_first_vars[(pid, gw)]
         return tout_reg_vars[(pid, gw)]
-
-    # ตัวแปร Slack สำหรับทีมที่ชอบ เพื่อไม่ให้เกิด Infeasible เมื่อ FT/งบไม่พอใน GW แรก
-    liked_slack = {}
-    for tid in liked_team_set:
-        for gw in target_gws:
-            liked_slack[(tid, gw)] = pulp.LpVariable(
-                f"liked_slack_{tid}_{gw}", lowBound=0.0, upBound=float(min_liked)
-            )
 
     # ตัวแปรลดความขัดแย้งเมื่อส่ง GKP/DEF ตัวจริงชนกับทีมคู่แข่งของกัปตันตัวเอง
     cap_def_conflict = {}
@@ -342,7 +310,7 @@ def solve_multi_period_fpl_alternatives(
 
     ft_cum_values = {0: 0.0}
     for s in range(1, MAX_FREE_TRANSFERS + 1):
-        ft_cum_values[s] = ft_cum_values[s - 1] + FT_VALUE_BY_STATE.get(s, FT_ROLL_VALUE)
+        ft_cum_values[s] = ft_cum_values[s - 1] + FT_VALUE_BY_STATE.get(s, 0.0)
     ft_val_expr = {
         k: pulp.lpSum([ft_cum_values[s] * ft_state_vars[(k, s)] for s in ft_states])
         for k in range(num_gws + 1)
@@ -367,13 +335,6 @@ def solve_multi_period_fpl_alternatives(
             for p in filtered_players
         ])
 
-        if liked_team_set:
-            gw_points += pulp.lpSum([
-                0.25 * squad_vars[(p["id"], gw)]
-                for p in filtered_players
-                if p.get("team_id") in liked_team_set
-            ])
-
         if "TC" in chip_types:
             gw_points += pulp.lpSum([tc_active[(p["id"], gw)] * p["xp_by_gw"][gw] for p in filtered_players])
 
@@ -395,11 +356,6 @@ def solve_multi_period_fpl_alternatives(
             for c in chip_types
         ])
 
-        liked_penalty = (
-            25.0 * pulp.lpSum([liked_slack[(tid, gw)] for tid in liked_team_set])
-            if liked_team_set
-            else 0.0
-        )
         owned_banned_penalty = (
             30.0 * pulp.lpSum([squad_vars[(pid, gw)] for pid in owned_banned_ids if (pid, gw) in squad_vars])
             if owned_banned_ids
@@ -419,7 +375,6 @@ def solve_multi_period_fpl_alternatives(
             + (ITB_VALUE * bank_vars[gw])
             - (effective_hit_penalty * hits_vars[gw])
             - chip_penalties
-            - liked_penalty
             - owned_banned_penalty
             - cap_def_penalty
         )
@@ -460,8 +415,10 @@ def solve_multi_period_fpl_alternatives(
                 for p in filtered_players
             ]) >= 14 * chip_vars[("BB", gw)]
 
-    current_team_value = sum(p["sell_price"] for p in filtered_players if p["id"] in my_set)
-    total_budget_cap = bank + current_team_value
+    fh_price = {
+        p["id"]: (p["sell_price"] if p["id"] in price_modified_ids else p["buy_price"])
+        for p in filtered_players
+    }
 
     # 7. Constraints รายสัปดาห์
     for idx, gw in enumerate(target_gws):
@@ -480,14 +437,6 @@ def solve_multi_period_fpl_alternatives(
                 prob += squad_vars[(pid, gw)] == 0
                 prob += perm_squad_vars[(pid, gw)] == 0
 
-        # กฎทีมที่ชอบ (Soft constraint พร้อม Slack กัน Infeasible)
-        for tid in liked_team_set:
-            prob += (
-                pulp.lpSum([squad_vars[(p["id"], gw)] for p in filtered_players if p.get("team_id") == tid])
-                + liked_slack[(tid, gw)]
-                >= min_liked
-            )
-
         # Active Squad 15 คน
         prob += pulp.lpSum([squad_vars[(p["id"], gw)] for p in filtered_players]) == TOTAL_SQUAD_SIZE
         prob += pulp.lpSum([squad_vars[(p["id"], gw)] for p in filtered_players if p["pos_id"] == 1]) == 2
@@ -498,9 +447,17 @@ def solve_multi_period_fpl_alternatives(
         for tid in set(p["team_id"] for p in filtered_players):
             prob += pulp.lpSum([squad_vars[(p["id"], gw)] for p in filtered_players if p["team_id"] == tid]) <= MAX_PLAYERS_PER_TEAM
 
-        # หากใช้ชิป Free Hit (is_fh = 1) บังคับเพดานราคารวม buy_price ของ 15 คน
+        # หากใช้ชิป Free Hit (is_fh = 1) คิดมูลค่าทีมจาก fh_price (ตัวเดิมที่กำไรใช้ sell_price ตัวใหม่ใช้ buy_price)
         if "FH" in chip_types:
-            prob += pulp.lpSum([squad_vars[(p["id"], gw)] * p["buy_price"] for p in filtered_players]) <= total_budget_cap + 1000.0 * (1 - is_fh)
+            prev_bank_expr = bank if prev_gw is None else bank_vars[prev_gw]
+            prev_perm_val = pulp.lpSum([
+                (p["in_initial_team"] if prev_gw is None else perm_squad_vars[(p["id"], prev_gw)]) * fh_price[p["id"]]
+                for p in filtered_players
+            ])
+            prob += (
+                pulp.lpSum([squad_vars[(p["id"], gw)] * fh_price[p["id"]] for p in filtered_players])
+                <= prev_perm_val + prev_bank_expr + 1000.0 * (1 - is_fh)
+            )
 
         # Permanent Squad 15 คน
         prob += pulp.lpSum([perm_squad_vars[(p["id"], gw)] for p in filtered_players]) == TOTAL_SQUAD_SIZE
@@ -611,12 +568,25 @@ def solve_multi_period_fpl_alternatives(
             prob += tout_first_vars[(pid, gw)] + tout_reg_vars[(pid, gw)] <= 1
             prob += len(target_gws) * pulp.lpSum([tout_first_vars[(pid, g)] for g in target_gws[: idx + 1]]) >= pulp.lpSum([tout_reg_vars[(pid, g)] for g in target_gws[idx:]])
 
+    # งดย้ายตัวในช่วงปลาย Horizon (แก้ Horizon-End Bias) ยกเว้นใช้ Wildcard
+    no_tr_last = max(0, int(no_transfer_last_gws or 0))
+    if no_tr_last > 0 and len(target_gws) > no_tr_last:
+        for blocked_gw in target_gws[-no_tr_last:]:
+            is_wc_gw = chip_vars[("WC", blocked_gw)] if "WC" in chip_types else 0
+            prob += (
+                pulp.lpSum([tin_vars[(p["id"], blocked_gw)] for p in filtered_players])
+                <= TOTAL_SQUAD_SIZE * is_wc_gw
+            )
+
     k_target = max(1, int(num_alternatives or 1))
     alternatives = []
     pos_quotas = {1: 2, 2: 5, 3: 5, 4: 3}
 
     for iter_idx in range(k_target):
-        solver_cmd = _build_mip_solver(gap_rel=0.01, time_limit=(20 if iter_idx == 0 else 12))
+        solver_cmd = _build_mip_solver(
+            gap_rel=gap_rel,
+            time_limit=(time_limit if iter_idx == 0 else min(12, time_limit)),
+        )
         solve_failed_status = None
         try:
             prob.solve(solver_cmd)
@@ -709,8 +679,10 @@ def solve_multi_period_fpl_alternatives(
             gw_total_xp = round(starters_xp + bench_xp - hits_deduction, 2)
 
             if active_chip == "FH":
-                fh_squad_cost = sum(p["buy_price"] for p in (starters + bench_gkp + bench_outfield))
-                plan_bank = round(max(0.0, total_budget_cap - fh_squad_cost), 2)
+                prev_team_val = sum(fh_price[p["id"]] for p in filtered_players if p["id"] in prev_team_ids)
+                prev_bank_val = bank if prev_gw is None else _val(bank_vars[prev_gw])
+                fh_squad_cost = sum(fh_price[p["id"]] for p in (starters + bench_gkp + bench_outfield))
+                plan_bank = round(max(0.0, (prev_team_val + prev_bank_val) - fh_squad_cost), 2)
             else:
                 plan_bank = round(_val(bank_vars[gw]), 2)
 
@@ -796,3 +768,167 @@ def solve_multi_period_fpl_alternatives(
                 prob += pulp.lpSum(cut_terms) >= 1
 
     return alternatives
+
+
+def apply_xp_noise(
+    players: list,
+    target_gws: list,
+    rng: random.Random,
+    noise_strength: float = 1.0,
+) -> list:
+    """จำลองความไม่แน่นอนของแต้มคาดหวัง (xP) ตามโอกาสลงสนาม (xMins) โดยไม่แก้ข้อมูลต้นฉบับ"""
+    perturbed_players = []
+    strength = float(noise_strength)
+    for p in players:
+        p_copy = p.copy()
+        orig_xp_by_gw = p.get("xp_by_gw", {})
+        xmins_by_gw = p.get("xmins_by_gw", {})
+        default_xmins = float(p.get("xmins", 0.0))
+
+        noisy_xp = {}
+        for gw in target_gws:
+            base_xp = float(orig_xp_by_gw.get(gw, 0.0))
+            if base_xp <= 0.0:
+                noisy_xp[gw] = 0.0
+            else:
+                xmins = float(xmins_by_gw.get(gw, default_xmins))
+                sigma = base_xp * (max(8.0, 95.0 - min(90.0, xmins)) / 120.0) * strength
+                noisy_xp[gw] = round(max(0.0, base_xp + rng.gauss(0.0, sigma)), 3)
+
+        p_copy["xp_by_gw"] = noisy_xp
+        perturbed_players.append(p_copy)
+
+    return perturbed_players
+
+
+def run_sensitivity_analysis(
+    players,
+    my_player_ids,
+    bank,
+    initial_ft,
+    target_gws,
+    chips_available: dict,
+    enable_chips: bool = True,
+    locked_player_ids: list = None,
+    banned_player_ids: list = None,
+    dgw_bgw_info: dict = None,
+    max_hits_per_gw: int = None,
+    allowed_chips: list = None,
+    forced_chip: str = None,
+    no_transfer_last_gws: int = 0,
+    num_runs: int = 10,
+    noise_strength: float = 1.0,
+    seed: int = 42,
+    progress_callback=None,
+) -> dict:
+    """รัน Monte Carlo Sensitivity Analysis หลายรอบด้วย HiGHS เพื่อหาความถี่ของการย้ายตัวและกัปตันที่เสถียรที่สุด"""
+    locked_ids = set(locked_player_ids or [])
+
+    base_pool = filter_candidate_pool(
+        players,
+        my_player_ids,
+        locked_player_ids=locked_ids,
+        banned_player_ids=banned_player_ids,
+    )
+
+    total_runs = max(1, int(num_runs or 1))
+    rng = random.Random(seed)
+
+    move_counts = Counter()
+    buy_counts = Counter()
+    sell_counts = Counter()
+    captain_counts = Counter()
+    squad_counts = Counter()
+    starter_counts = Counter()
+    player_meta = {}
+    successful_runs = 0
+
+    for run_idx in range(total_runs):
+        noisy_players = apply_xp_noise(base_pool, target_gws, rng, noise_strength=noise_strength)
+        try:
+            alts = solve_multi_period_fpl_alternatives(
+                players=noisy_players,
+                my_player_ids=my_player_ids,
+                bank=bank,
+                initial_ft=initial_ft,
+                target_gws=target_gws,
+                chips_available=chips_available,
+                enable_chips=enable_chips,
+                locked_player_ids=locked_player_ids,
+                banned_player_ids=banned_player_ids,
+                dgw_bgw_info=dgw_bgw_info,
+                max_hits_per_gw=max_hits_per_gw,
+                allowed_chips=allowed_chips,
+                forced_chip=forced_chip,
+                no_transfer_last_gws=no_transfer_last_gws,
+                num_alternatives=1,
+                gap_rel=0.02,
+                time_limit=8,
+            )
+            p0 = alts[0]["plans"][0]
+            move_label = alts[0]["gw1_summary"]
+
+            successful_runs += 1
+            move_counts[move_label] += 1
+
+            if p0["chip"] == "FH":
+                buy_counts["Free Hit"] += 1
+                sell_counts["Free Hit"] += 1
+            elif not p0["transfers_in"]:
+                buy_counts["ไม่ซื้อ (Roll FT)"] += 1
+                sell_counts["ไม่ขาย (Roll FT)"] += 1
+            else:
+                for p in p0["transfers_in"]:
+                    buy_counts[f"{p['web_name']} ({p['team']})"] += 1
+                for p in p0["transfers_out"]:
+                    sell_counts[f"{p['web_name']} ({p['team']})"] += 1
+
+            cap = p0["captain"]
+            captain_counts[f"{cap['web_name']} ({cap['team']})"] += 1
+
+            for p in p0["starters"]:
+                squad_counts[p["id"]] += 1
+                starter_counts[p["id"]] += 1
+                player_meta[p["id"]] = (f"{p['web_name']} ({p['team']})", p["position"])
+            for p in p0["bench"]:
+                squad_counts[p["id"]] += 1
+                player_meta[p["id"]] = (f"{p['web_name']} ({p['team']})", p["position"])
+        except ValueError:
+            pass
+        finally:
+            if progress_callback is not None:
+                progress_callback(run_idx + 1, total_runs)
+
+    if successful_runs == 0:
+        raise ValueError("ไม่สามารถรัน Sensitivity Analysis ได้ภายใต้เงื่อนไขปัจจุบัน")
+
+    return {
+        "num_runs": total_runs,
+        "successful_runs": successful_runs,
+        "gw": target_gws[0],
+        "top_moves": [
+            {"move": m, "count": c, "pct": round(c * 100.0 / successful_runs, 1)}
+            for m, c in move_counts.most_common(10)
+        ],
+        "top_buys": [
+            {"player": name, "count": c, "pct": round(c * 100.0 / successful_runs, 1)}
+            for name, c in buy_counts.most_common(10)
+        ],
+        "top_sells": [
+            {"player": name, "count": c, "pct": round(c * 100.0 / successful_runs, 1)}
+            for name, c in sell_counts.most_common(10)
+        ],
+        "top_captains": [
+            {"captain": name, "count": c, "pct": round(c * 100.0 / successful_runs, 1)}
+            for name, c in captain_counts.most_common(5)
+        ],
+        "squad_psb": [
+            {
+                "player": player_meta[pid][0],
+                "pos": player_meta[pid][1],
+                "squad_pct": round(c * 100.0 / successful_runs, 1),
+                "starter_pct": round(starter_counts.get(pid, 0) * 100.0 / successful_runs, 1),
+            }
+            for pid, c in squad_counts.most_common(20)
+        ],
+    }

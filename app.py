@@ -10,19 +10,19 @@ import ui_components
 # ป้องกันปัญหา Stale Cache ใน sys.modules ของ Streamlit Cloud เมื่อมีการ Deploy โค้ดใหม่
 if not hasattr(fpl_api, "fetch_fpl_global_market"):
     importlib.reload(fpl_api)
-if not hasattr(optimizer, "solve_multi_period_fpl_alternatives"):
+if not hasattr(optimizer, "run_sensitivity_analysis"):
     importlib.reload(optimizer)
 if not hasattr(ui_components, "render_top_bar"):
     importlib.reload(ui_components)
 
-from config import MY_TEAM_ID, DEFAULT_LEAGUES, MAX_PLAYERS_PER_TEAM
+from config import MY_TEAM_ID, MAX_PLAYERS_PER_TEAM
 from fpl_api import (
     fetch_fpl_global_market,
     fetch_fpl_user_squad,
     fetch_minileague_eo,
     FPLGameUpdatingError,
 )
-from optimizer import solve_multi_period_fpl_alternatives
+from optimizer import solve_multi_period_fpl_alternatives, run_sensitivity_analysis
 from ui_components import (
     inject_custom_css,
     render_sidebar_brand,
@@ -48,10 +48,8 @@ inject_custom_css()
 
 # 2-Tier Caching: ข้อมูลตลาดกลางแคช 15 นาทีร่วมกันทุกคน ป้องกัน FPL Rate Limit (429)
 @st.cache_data(ttl=900)
-def load_global_market(xg_weight: float, cs_weight: float, horizon_weeks: int = 3):
-    return fetch_fpl_global_market(
-        xg_weight=xg_weight, cs_weight=cs_weight, horizon_weeks=horizon_weeks
-    )
+def load_global_market(horizon_weeks: int = 3):
+    return fetch_fpl_global_market(horizon_weeks=horizon_weeks)
 
 
 # ข้อมูลผู้ใช้แคชสั้น 2 นาทีเพื่อความสดใหม่ ดึงเฉพาะ Picks และชิป
@@ -122,8 +120,11 @@ with model_box:
             step=1,
             help="จำนวนสัปดาห์ล่วงหน้าที่นำมาจำลองการย้ายตัวและชิป (1–5 สัปดาห์)",
         )
-        xg_slider = st.slider("น้ำหนักเกมรุก (xG & xA)", 0.5, 2.0, 1.10, 0.05)
-        cs_slider = st.slider("น้ำหนักเกมรับ (Clean Sheet)", 0.0, 2.0, 0.90, 0.05)
+        no_tr_last_gw = st.checkbox(
+            "งดย้ายตัวใน GW สุดท้ายของ Horizon",
+            value=True,
+            help="ป้องกันการย้ายตัวระยะสั้นช่วงท้ายแผน (Horizon-end bias) เมื่อวางแผนตั้งแต่ 3 สัปดาห์ขึ้นไป",
+        )
         num_alternatives_slider = st.slider(
             "จำนวนแผนทางเลือก (Top-K)",
             min_value=1,
@@ -139,7 +140,7 @@ if input_team_id <= 0:
 
 try:
     with st.spinner("กำลังโหลดข้อมูลตลาดนักเตะและคำนวณ xP..."):
-        global_market = load_global_market(xg_slider, cs_slider, horizon_slider)
+        global_market = load_global_market(horizon_slider)
     with st.spinner(f"กำลังดึงข้อมูลทีม (ID: {input_team_id})..."):
         (
             players,
@@ -155,69 +156,36 @@ try:
     my_squad = [p for p in players if p["id"] in my_team_ids]
     squad_value = sum(p["sell_price"] for p in my_squad)
 
-    # เตรียมข้อมูลทีมทั้งหมดสำหรับเลือกชอบ / ไม่ชอบ
     teams_info = global_market.get("teams_info") or {
         p["team_id"]: {"id": p["team_id"], "short_name": p["team"], "name": p["team"]}
         for p in players
     }
-    sorted_teams = sorted(teams_info.values(), key=lambda t: t["name"])
-    team_options = {f"{t['name']} ({t['short_name']})": t["id"] for t in sorted_teams}
-    team_short_map = {t["id"]: t["short_name"] for t in teams_info.values()}
 
-    # 1. ความชอบระดับทีม & รายนักเตะ
+    # 1. เจาะจงรายนักเตะ (Lock / Ban)
     with pref_box:
-        render_sidebar_section("ทีมและนักเตะที่ชอบ / ไม่ชอบ")
+        render_sidebar_section("เจาะจงรายนักเตะ (Lock / Ban)")
 
-        selected_liked_teams = st.multiselect(
-            "ทีมที่ชอบ (ดึงเข้าทีม)",
-            options=list(team_options.keys()),
+        sorted_players = sorted(players, key=lambda x: (x["pos_id"], x["team"], -x["buy_price"]))
+        player_label_map = {
+            p["id"]: f"{p['web_name']} ({p['position']} · {p['team']}) £{p['buy_price']:.1f}M"
+            for p in sorted_players
+        }
+        all_player_ids = [p["id"] for p in sorted_players]
+
+        locked_ids = st.multiselect(
+            "บังคับมีในทีม (Lock)",
+            options=all_player_ids,
             default=[],
-            help="ระบบจะพยายามดึงนักเตะจากทีมที่เลือกเข้าสู่ทีมให้ครบตามจำนวนขั้นต่ำ (ไม่เกิน 3 คน/ทีมตามกติกา)",
+            format_func=lambda pid: player_label_map[pid],
         )
-        liked_team_ids = [team_options[k] for k in selected_liked_teams]
 
-        if liked_team_ids:
-            min_per_liked_team = st.slider(
-                "ขั้นต่ำต่อทีมที่ชอบ (คน)",
-                min_value=1,
-                max_value=MAX_PLAYERS_PER_TEAM,
-                value=1,
-                step=1,
-            )
-        else:
-            min_per_liked_team = 1
-
-        available_ban_teams = [k for k in team_options.keys() if k not in selected_liked_teams]
-        selected_banned_teams = st.multiselect(
-            "ทีมที่ไม่ชอบ (ห้ามดึงเข้า / ขายออก)",
-            options=available_ban_teams,
+        available_ban_ids = [pid for pid in all_player_ids if pid not in locked_ids]
+        banned_ids = st.multiselect(
+            "ห้ามมีในทีม (Ban)",
+            options=available_ban_ids,
             default=[],
-            help="ห้ามซื้อผู้เล่นจากทีมเหล่านี้เด็ดขาด และจะทยอยขายตัวที่มีอยู่ในทีมปัจจุบันออกให้เร็วที่สุด",
+            format_func=lambda pid: player_label_map[pid],
         )
-        banned_team_ids = [team_options[k] for k in selected_banned_teams]
-
-        with st.expander("เจาะจงรายนักเตะ (Lock / Ban รายคน)", expanded=False):
-            sorted_players = sorted(players, key=lambda x: (x["pos_id"], x["team"], -x["buy_price"]))
-            player_label_map = {
-                p["id"]: f"{p['web_name']} ({p['position']} · {p['team']}) £{p['buy_price']:.1f}M"
-                for p in sorted_players
-            }
-            all_player_ids = [p["id"] for p in sorted_players]
-
-            locked_ids = st.multiselect(
-                "บังคับมีในทีม (Lock)",
-                options=all_player_ids,
-                default=[],
-                format_func=lambda pid: player_label_map[pid],
-            )
-
-            available_ban_ids = [pid for pid in all_player_ids if pid not in locked_ids]
-            banned_ids = st.multiselect(
-                "ห้ามมีในทีม (Ban)",
-                options=available_ban_ids,
-                default=[],
-                format_func=lambda pid: player_label_map[pid],
-            )
 
     # 2. โควตาย้ายตัว & แต้มลบ
     with transfer_box:
@@ -229,7 +197,7 @@ try:
             value=round(float(bank), 1),
             step=0.1,
             format="%.1f",
-            help="FPL Public API ไม่ส่งราคาขายหักภาษี 50% ของนักเตะในทีม สามารถปรับยอดเงินจริงในคลังได้ที่นี่",
+            help="คำนวณราคาขายจริงหักกำไร 50% จากประวัติการย้ายตัวแล้ว (ปรับแก้ได้หากต้องการจำลองงบ)",
         )
         custom_ft = st.number_input(
             "Free Transfers ในมือ (1–5)",
@@ -315,6 +283,8 @@ try:
         else:
             st.caption("ปิดการใช้ชิปทุกชนิด")
 
+    no_tr_last_val = 1 if (no_tr_last_gw and len(target_gws) >= 3) else 0
+
     # แก้สมการหาแผนที่ดีที่สุดก่อนแสดงผล Top Bar & Tabs
     with st.spinner("กำลังคำนวณแผนการจัดทีมและย้ายตัวที่ดีที่สุด..."):
         try:
@@ -332,9 +302,7 @@ try:
                 max_hits_per_gw=max_hits_allowed,
                 allowed_chips=allowed_chips_list,
                 forced_chip=forced_chip,
-                liked_team_ids=liked_team_ids,
-                banned_team_ids=banned_team_ids,
-                min_per_liked_team=min_per_liked_team,
+                no_transfer_last_gws=no_tr_last_val,
                 num_alternatives=num_alternatives_slider,
             )
         except ValueError as solve_err:
@@ -355,7 +323,7 @@ try:
                 }
                 for alt in alternatives
             ]
-            st.dataframe(pd.DataFrame(alt_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(alt_rows), width="stretch", hide_index=True)
             alt_labels = [f"แผน #{alt['rank']} · {alt['gw1_summary']}" for alt in alternatives]
             selected_label = st.radio(
                 "เลือกแผนที่ต้องการดูรายละเอียด:",
@@ -391,10 +359,8 @@ try:
                 st.markdown(f"- {msg}")
 
     # TABS
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    tab1, tab2, tab3, tab4 = st.tabs([
         "แผนรายสัปดาห์",
-        "จำลองซื้อ-ขาย",
-        "ราคาตลาด",
         "ขุมกำลังปัจจุบัน",
         "วิเคราะห์มินิลีก (EO)",
         "ตารางโปรแกรม (FDR)",
@@ -405,12 +371,6 @@ try:
     # -------------------------------------------------------------------------
     with tab1:
         pref_parts = []
-        if liked_team_ids:
-            liked_names = ", ".join(team_short_map.get(tid, str(tid)) for tid in liked_team_ids)
-            pref_parts.append(f"ทีมที่ชอบ: {liked_names} (ขั้นต่ำ {min_per_liked_team} คน/ทีม)")
-        if banned_team_ids:
-            banned_names = ", ".join(team_short_map.get(tid, str(tid)) for tid in banned_team_ids)
-            pref_parts.append(f"ทีมที่ไม่ชอบ: {banned_names}")
         if locked_ids:
             pref_parts.append(f"Lock รายคน: {len(locked_ids)} คน")
         if banned_ids:
@@ -421,10 +381,7 @@ try:
 
         # แจ้งเตือนหากมีนักเตะที่แบนอยู่ในทีมเดิมแต่ยังขายออกไม่หมดใน GW1 เพราะติดเพดาน FT/Hits
         gw1_ids = {p["id"] for p in plans[0]["starters"] + plans[0]["bench"]}
-        effective_banned_ids = (
-            set(banned_ids)
-            | {p["id"] for p in my_squad if p["team_id"] in set(banned_team_ids)}
-        ) - set(locked_ids)
+        effective_banned_ids = set(banned_ids) - set(locked_ids)
         still_banned_gw1 = [p for p in my_squad if p["id"] in effective_banned_ids and p["id"] in gw1_ids]
         if still_banned_gw1:
             phase_notes = []
@@ -442,33 +399,13 @@ try:
                 else:
                     phase_notes.append(f"{p['web_name']} ({p['team']}) → รอโควตา FT ถัดไป")
             st.warning(
-                "ยังมีนักเตะจากกลุ่มที่ไม่ชอบค้างอยู่ใน GW แรกเนื่องจากจำกัดจำนวนย้ายฟรี/แต้มลบ: "
+                "ยังมีนักเตะที่ Ban ค้างอยู่ใน GW แรกเนื่องจากจำกัดจำนวนย้ายฟรี/แต้มลบ: "
                 + ", ".join(phase_notes)
                 + " (หากต้องการขายทันที ให้ปรับนโยบายแต้มลบหรือใช้ Wildcard)"
             )
 
-        if liked_team_ids:
-            gw1_squad = plans[0]["starters"] + plans[0]["bench"]
-            unmet_liked = []
-            for tid in liked_team_ids:
-                cnt = sum(1 for p in gw1_squad if p["team_id"] == tid)
-                if cnt < min_per_liked_team:
-                    unmet_liked.append(f"{team_short_map.get(tid, tid)} ({cnt}/{min_per_liked_team} คน)")
-            if unmet_liked:
-                st.caption(
-                    "หมายเหตุทีมที่ชอบใน GW แรก: "
-                    + ", ".join(unmet_liked)
-                    + " — ระบบจะทยอยดึงเข้าเพิ่มในสัปดาห์ถัดไปตามโควตา FT และงบประมาณ"
-                )
-
         render_strategic_roadmap(plans)
         render_chip_advisor(plans, my_squad, dgw_bgw_info, custom_bank, custom_ft, next_gw)
-
-        view_mode = st.radio(
-            "มุมมองแผนผังทีม",
-            ["ผังสนาม (Pitch View)", "ตารางสถิติ (Table View)"],
-            horizontal=True,
-        )
 
         gw_tab_labels = [
             f"GW {plan['gw']}" + (f" · {plan['chip']}" if plan["chip"] else "")
@@ -485,193 +422,128 @@ try:
 
                 render_transfer_cards(plan)
                 render_top_captains(plan)
+                render_pitch_view(plan, locked_ids)
 
-                if view_mode == "ผังสนาม (Pitch View)":
-                    render_pitch_view(plan, locked_ids, liked_team_ids)
+        with st.expander("ทดสอบความเสถียรของแผน (Sensitivity / Robustness Check)", expanded=False):
+            st.caption(
+                "จำลองความผันผวนของ xP ตามโอกาสลงสนาม (xMins) หลายรอบ เพื่อดูว่าแผนการย้ายตัวและกัปตันใดชนะบ่อยที่สุด ลดโอกาส Overfit กับตัวเลขคาดการณ์ชุดเดียว"
+            )
+            sim_col1, sim_col2, sim_col3 = st.columns([2, 2, 1.5])
+            with sim_col1:
+                sim_runs = st.slider("จำนวนรอบจำลอง", min_value=5, max_value=20, value=10, step=5)
+            with sim_col2:
+                sim_noise = st.slider("ระดับความผันผวน (Noise)", min_value=0.5, max_value=1.5, value=1.0, step=0.25)
+            with sim_col3:
+                st.write("")
+                run_sim_clicked = st.button("เริ่มทดสอบความเสถียร", type="primary", width="stretch")
+
+            sim_context_key = (
+                int(input_team_id),
+                round(float(custom_bank), 1),
+                int(custom_ft),
+                tuple(target_gws),
+                tuple(sorted(locked_ids)),
+                tuple(sorted(banned_ids)),
+                max_hits_allowed,
+                tuple(sorted(allowed_chips_list)),
+                forced_chip,
+                int(no_tr_last_val),
+                int(sim_runs),
+                float(sim_noise),
+            )
+
+            if run_sim_clicked:
+                progress_bar = st.progress(0.0, text="กำลังเตรียมจำลอง Sensitivity Analysis...")
+                try:
+                    sim_res = run_sensitivity_analysis(
+                        players=players,
+                        my_player_ids=my_team_ids,
+                        bank=custom_bank,
+                        initial_ft=custom_ft,
+                        target_gws=target_gws,
+                        chips_available=chips_available,
+                        enable_chips=True,
+                        locked_player_ids=locked_ids,
+                        banned_player_ids=banned_ids,
+                        dgw_bgw_info=dgw_bgw_info,
+                        max_hits_per_gw=max_hits_allowed,
+                        allowed_chips=allowed_chips_list,
+                        forced_chip=forced_chip,
+                        no_transfer_last_gws=no_tr_last_val,
+                        num_runs=sim_runs,
+                        noise_strength=sim_noise,
+                        progress_callback=lambda done, total: progress_bar.progress(
+                            done / total, text=f"จำลองรอบที่ {done}/{total}..."
+                        ),
+                    )
+                    st.session_state["sensitivity_cache"] = {"key": sim_context_key, "result": sim_res}
+                except ValueError as sim_err:
+                    st.error(f"ไม่สามารถทดสอบความเสถียรได้: {sim_err}")
+                finally:
+                    progress_bar.empty()
+
+            cached_sim = st.session_state.get("sensitivity_cache")
+            if cached_sim and cached_sim.get("key") == sim_context_key:
+                sim_res = cached_sim["result"]
+                top_move = sim_res["top_moves"][0]
+                summary_msg = (
+                    f"GW {sim_res['gw']} (สำเร็จ {sim_res['successful_runs']}/{sim_res['num_runs']} รอบ) — "
+                    f"แผนอันดับ 1: **{top_move['move']}** (ชนะ **{top_move['pct']:.1f}%**)"
+                )
+                if top_move["pct"] >= 60.0:
+                    st.success(summary_msg)
+                elif top_move["pct"] >= 40.0:
+                    st.info(summary_msg)
                 else:
-                    st.markdown("**11 ตัวจริง**")
-                    starters_data = []
-                    for p in plan["starters"]:
-                        role = ""
-                        if p["id"] == plan["captain"]["id"]:
-                            role = " (TC)" if plan["chip"] == "TC" else " (C)"
-                        elif p["id"] == plan["vice_captain"]["id"]:
-                            role = " (VC)"
-                        tags = []
-                        if p["id"] in locked_ids:
-                            tags.append("LOCK")
-                        if p.get("team_id") in liked_team_ids:
-                            tags.append("FAV")
-                        if p.get("is_dgw", {}).get(gw, False):
-                            tags.append("2x")
-                        tag_str = f" [{' '.join(tags)}]" if tags else ""
+                    st.warning(summary_msg + " · สูสีมาก ควรพิจารณาแผนรองร่วมด้วย")
 
-                        starters_data.append({
-                            "ตำแหน่ง": p["position"],
-                            "นักเตะ": f"{p['web_name']}{role}{tag_str}",
-                            "ทีม": p["team"],
-                            "คู่แข่ง": p["fixtures"].get(gw, "-"),
-                            "xMins": f"{p.get('xmins_by_gw', {}).get(gw, p['xmins'])} น.",
-                            "ความเสี่ยง": p.get("risk_by_gw", {}).get(gw, p["risk"]),
-                            "xP": p["xp_by_gw"][gw],
-                        })
-                    st.dataframe(pd.DataFrame(starters_data), hide_index=True, width="stretch")
+                st.markdown("**แผน GW แรกที่ถูกเลือกบ่อยที่สุด (Move Confidence)**")
+                moves_df = pd.DataFrame([
+                    {"แผน GW แรก": m["move"], "จำนวนครั้ง": m["count"], "ความถี่ (%)": m["pct"]}
+                    for m in sim_res["top_moves"]
+                ])
+                st.dataframe(moves_df, hide_index=True, width="stretch")
 
-                    if plan["chip"] != "BB" and plan["bench"]:
-                        st.markdown("**ตัวสำรอง**")
-                        bench_labels = ["GK Sub", "Bench 1", "Bench 2", "Bench 3"]
-                        bench_data = []
-                        for label, p in zip(bench_labels, plan["bench"]):
-                            dgw_str = " [2x]" if p.get("is_dgw", {}).get(gw, False) else ""
-                            bench_data.append({
-                                "ลำดับ": label,
-                                "นักเตะ": f"{p['web_name']}{dgw_str}",
-                                "ทีม": p["team"],
-                                "คู่แข่ง": p["fixtures"].get(gw, "-"),
-                                "xMins": f"{p.get('xmins_by_gw', {}).get(gw, p['xmins'])} น.",
-                                "ความเสี่ยง": p.get("risk_by_gw", {}).get(gw, p["risk"]),
-                                "xP": p["xp_by_gw"][gw],
-                            })
-                        st.dataframe(pd.DataFrame(bench_data), hide_index=True, width="stretch")
+                bs_col1, bs_col2 = st.columns(2)
+                with bs_col1:
+                    st.markdown("**ตัวที่ถูกซื้อบ่อยสุด (Top Buys)**")
+                    buys_df = pd.DataFrame([
+                        {"นักเตะ": b["player"], "จำนวนครั้ง": b["count"], "ความถี่ (%)": b["pct"]}
+                        for b in sim_res["top_buys"]
+                    ])
+                    st.dataframe(buys_df, hide_index=True, width="stretch")
+                with bs_col2:
+                    st.markdown("**ตัวที่ถูกขายบ่อยสุด (Top Sells)**")
+                    sells_df = pd.DataFrame([
+                        {"นักเตะ": s["player"], "จำนวนครั้ง": s["count"], "ความถี่ (%)": s["pct"]}
+                        for s in sim_res["top_sells"]
+                    ])
+                    st.dataframe(sells_df, hide_index=True, width="stretch")
+
+                st.markdown("**กัปตันที่ถูกเลือกบ่อยสุด**")
+                caps_df = pd.DataFrame([
+                    {"กัปตัน": c["captain"], "จำนวนครั้ง": c["count"], "ความถี่ (%)": c["pct"]}
+                    for c in sim_res["top_captains"]
+                ])
+                st.dataframe(caps_df, hide_index=True, width="stretch")
+
+                if forced_chip in ("WC", "FH") and sim_res.get("squad_psb"):
+                    st.markdown("**ความถี่นักเตะติดทีม (Squad PSB%)**")
+                    psb_df = pd.DataFrame([
+                        {
+                            "นักเตะ": item["player"],
+                            "ตำแหน่ง": item["pos"],
+                            "ติดทีม 15 คน (%)": item["squad_pct"],
+                            "ติด 11 ตัวจริง (%)": item["starter_pct"],
+                        }
+                        for item in sim_res["squad_psb"]
+                    ])
+                    st.dataframe(psb_df, hide_index=True, width="stretch")
 
     # -------------------------------------------------------------------------
-    # TAB 2: TRANSFER CALCULATOR
+    # TAB 2: CURRENT SQUAD OVERVIEW
     # -------------------------------------------------------------------------
     with tab2:
-        st.subheader("จำลองการเปลี่ยนตัวแบบ 1 ต่อ 1")
-        available_market = [
-            p for p in players
-            if p["id"] not in my_team_ids and p.get("status") != "u"
-        ]
-        available_market.sort(
-            key=lambda x: (sum(x["xp_by_gw"].values()), x["buy_price"]),
-            reverse=True,
-        )
-
-        option_labels = [
-            f"{p['web_name']} ({p['position']} · {p['team']}) — £{p['buy_price']:.1f}M | {sum(p['xp_by_gw'].values()):.1f} xP"
-            for p in available_market
-        ]
-        target_idx = st.selectbox(
-            "เลือกนักเตะเป้าหมายที่สนใจดึงเข้า:",
-            options=list(range(len(available_market))),
-            format_func=lambda i: option_labels[i],
-        )
-        target_p = available_market[target_idx]
-
-        target_horizon_xp = round(sum(target_p["xp_by_gw"].get(g, 0.0) for g in target_gws), 2)
-
-        p_col1, p_col2, p_col3, p_col4, p_col5 = st.columns(5)
-        p_col1.metric("ราคาซื้อ", f"£{target_p['buy_price']:.1f}M")
-        p_col2.metric("xMins / นัด", f"{target_p['xmins']} น.")
-        p_col3.metric("ความเสี่ยง", target_p["risk"])
-        p_col4.metric(f"คู่แข่ง GW {next_gw}", target_p["fixtures"].get(next_gw, "-"))
-        p_col5.metric(f"xP รวม {len(target_gws)} นัด", f"{target_horizon_xp:.1f}")
-
-        squad_same_pos = [p for p in my_squad if p["position"] == target_p["position"]]
-        squad_same_pos.sort(key=lambda x: (sum(x["xp_by_gw"].values()), x["form"]))
-
-        team_counts = {}
-        for sp in my_squad:
-            team_counts[sp["team_id"]] = team_counts.get(sp["team_id"], 0) + 1
-
-        st.markdown(f"#### เปรียบเทียบกับนักเตะตำแหน่ง **{target_p['position']}** ในทีมคุณ")
-
-        swap_candidates = []
-        for p in squad_same_pos:
-            remaining_bank = custom_bank + p["sell_price"] - target_p["buy_price"]
-            is_affordable = remaining_bank >= -1e-9
-
-            new_club_count = team_counts.get(target_p["team_id"], 0) - (
-                1 if p["team_id"] == target_p["team_id"] else 0
-            ) + 1
-            club_limit_ok = new_club_count <= MAX_PLAYERS_PER_TEAM
-
-            xp_diff_next = target_p["xp_by_gw"].get(next_gw, 0.0) - p["xp_by_gw"].get(next_gw, 0.0)
-            p_horizon_xp = sum(p["xp_by_gw"].get(g, 0.0) for g in target_gws)
-            xp_diff_horizon = target_horizon_xp - p_horizon_xp
-
-            if not club_limit_ok:
-                status_str = f"เกินโควตา {MAX_PLAYERS_PER_TEAM} คน/{target_p['team']}"
-            elif not is_affordable:
-                status_str = "งบไม่พอ"
-            else:
-                status_str = "พร้อมย้าย"
-
-            swap_candidates.append({
-                "ขายออก": p["web_name"],
-                "ทีม": p["team"],
-                "xMins": f"{p['xmins']} น.",
-                "ราคาขาย": f"£{p['sell_price']:.1f}M",
-                f"GW {next_gw}": p["fixtures"].get(next_gw, "-"),
-                f"ส่วนต่าง GW {next_gw}": f"{xp_diff_next:+.2f}",
-                f"ส่วนต่าง {len(target_gws)} นัด": f"{xp_diff_horizon:+.2f}",
-                "เงินเหลือ": f"£{remaining_bank:.1f}M",
-                "สถานะ": status_str,
-            })
-
-        st.dataframe(pd.DataFrame(swap_candidates), width="stretch", hide_index=True)
-
-    # -------------------------------------------------------------------------
-    # TAB 3: MARKET PRICE TRACKER
-    # -------------------------------------------------------------------------
-    with tab3:
-        st.subheader("แนวโน้มราคาตลาด (Daily Price Tracker)")
-        my_squad_fall_risk = [p for p in my_squad if p["price_trend"]["progress_pct"] <= -50.0]
-        solver_target_rise_risk = [p for p in plans[0]["transfers_in"] if p["price_trend"]["progress_pct"] >= 50.0]
-
-        warn_col1, warn_col2 = st.columns(2)
-        with warn_col1:
-            if my_squad_fall_risk:
-                st.error("นักเตะในทีมที่เสี่ยงราคาตกเร็วๆ นี้:")
-                for p in my_squad_fall_risk:
-                    st.write(f"- **{p['web_name']}** ({p['team']}) — Net: `{p['price_trend']['net_transfers']:,}` ({p['price_trend']['status']})")
-            else:
-                st.success("ผู้เล่นในทีมปัจจุบันยังไม่มีใครเสี่ยงราคาตกในระยะใกล้")
-
-        with warn_col2:
-            if solver_target_rise_risk:
-                st.warning("เป้าหมายในแผน GW นี้ที่มีแนวโน้มราคาขึ้น:")
-                for p in solver_target_rise_risk:
-                    st.write(f"- **{p['web_name']}** ({p['team']}) — Net: `+{p['price_trend']['net_transfers']:,}` ({p['price_trend']['status']})")
-            else:
-                st.info("นักเตะเป้าหมายที่แนะนำซื้อในสัปดาห์นี้ราคายังคงที่")
-
-        st.markdown("---")
-        col_risers, col_fallers = st.columns(2)
-
-        with col_risers:
-            st.markdown("#### Top 10 แนวโน้มราคาขึ้น (Risers)")
-            risers = sorted(players, key=lambda x: x["price_trend"]["net_transfers"], reverse=True)[:10]
-            riser_data = [{
-                "นักเตะ": p["web_name"],
-                "ทีม": p["team"],
-                "ตำแหน่ง": p["position"],
-                "ราคา": f"£{p['buy_price']:.1f}M",
-                "Net Transfers": f"+{p['price_trend']['net_transfers']:,}",
-                "ถือครอง": f"{p['price_trend']['ownership_pct']}%",
-                "สถานะ": p["price_trend"]["status"],
-            } for p in risers]
-            st.dataframe(pd.DataFrame(riser_data), hide_index=True, width="stretch")
-
-        with col_fallers:
-            st.markdown("#### Top 10 แนวโน้มราคาตก (Fallers)")
-            fallers = sorted(players, key=lambda x: x["price_trend"]["net_transfers"])[:10]
-            faller_data = [{
-                "นักเตะ": p["web_name"],
-                "ทีม": p["team"],
-                "ตำแหน่ง": p["position"],
-                "ราคา": f"£{p['buy_price']:.1f}M",
-                "Net Transfers": f"{p['price_trend']['net_transfers']:,}",
-                "ถือครอง": f"{p['price_trend']['ownership_pct']}%",
-                "สถานะ": p["price_trend"]["status"],
-            } for p in fallers]
-            st.dataframe(pd.DataFrame(faller_data), hide_index=True, width="stretch")
-
-    # -------------------------------------------------------------------------
-    # TAB 4: CURRENT SQUAD OVERVIEW
-    # -------------------------------------------------------------------------
-    with tab4:
         st.subheader("ขุมกำลัง 15 คนปัจจุบันและโปรแกรมล่วงหน้า")
         sorted_squad = sorted(my_squad, key=lambda p: (p["pos_id"], -p["buy_price"]))
         overview_list = []
@@ -685,7 +557,6 @@ try:
                 "xMins": f"{p['xmins']} น.",
                 "ความเสี่ยง": p["risk"],
                 "ข่าว/สถานะ": p.get("news") or "-",
-                "สถานะราคา": p["price_trend"]["status"],
                 "ฟอร์ม": p["form"],
                 f"xP รวม ({len(target_gws)} นัด)": total_horizon_xp,
             }
@@ -697,19 +568,15 @@ try:
         st.dataframe(pd.DataFrame(overview_list), width="stretch", hide_index=True)
 
     # -------------------------------------------------------------------------
-    # TAB 5: MINI-LEAGUE & EO ANALYSIS
+    # TAB 3: MINI-LEAGUE & EO ANALYSIS
     # -------------------------------------------------------------------------
-    with tab5:
+    with tab3:
         st.subheader("วิเคราะห์คู่แข่งใน Mini-League และ Effective Ownership (EO)")
 
         league_options = {}
         if url_league_ids:
             for idx, lid in enumerate(url_league_ids, 1):
                 league_options[f"มินิลีกจาก URL #{idx} (ID: {lid})"] = lid
-
-        for name, lid in DEFAULT_LEAGUES.items():
-            if lid > 0 and lid not in url_league_ids:
-                league_options[name] = lid
 
         league_options["กรอก League ID เอง"] = 0
 
@@ -830,11 +697,11 @@ try:
                 st.dataframe(pd.DataFrame(all_eo_list), hide_index=True, width="stretch")
 
     # -------------------------------------------------------------------------
-    # TAB 6: FIXTURE DIFFICULTY TICKER
+    # TAB 4: FIXTURE DIFFICULTY TICKER
     # -------------------------------------------------------------------------
-    with tab6:
+    with tab4:
         st.subheader(f"ตารางความยากโปรแกรมล่วงหน้า (GW {target_gws[0]}–{target_gws[-1]})")
-        st.caption("เรียงจากทีมที่โปรแกรมง่ายสุดไปยากสุด เพื่อช่วยตัดสินใจเลือกทีมที่ชอบ / ไม่ชอบใน Sidebar")
+        st.caption("เรียงจากทีมที่โปรแกรมง่ายสุดไปยากสุด เพื่อช่วยวางแผนการย้ายตัวและเลือกใช้ชิป")
         render_fixture_ticker(teams_info, global_market.get("fixture_details", {}), target_gws)
 
 except FPLGameUpdatingError as e:
