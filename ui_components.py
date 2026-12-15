@@ -34,12 +34,53 @@ div[data-testid="stMetricValue"] {
     border: 1px solid rgba(148, 163, 184, 0.16);
     border-radius: 12px;
     padding: 14px 18px;
-    margin-bottom: 16px;
+    margin-bottom: 20px;
     display: flex;
     justify-content: space-between;
     align-items: center;
     flex-wrap: wrap;
     gap: 12px;
+}
+
+.fpl-sublabel {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #94A3B8;
+    letter-spacing: 0.03em;
+    margin: 16px 0 8px 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.fpl-section-gap {
+    height: 1px;
+    background: rgba(148, 163, 184, 0.14);
+    margin: 26px 0 20px 0;
+}
+
+.fpl-gw-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin: 4px 0 14px 0;
+}
+
+.fpl-gw-pill {
+    background: #131926;
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12px;
+    color: #CBD5E1;
+}
+
+[data-testid="stMain"] div[data-testid="stExpander"] {
+    background-color: #131926 !important;
+    border: 1px solid rgba(148, 163, 184, 0.16) !important;
+    border-radius: 12px !important;
+    margin: 10px 0 18px 0 !important;
 }
 
 .fpl-kpi-strip {
@@ -79,8 +120,8 @@ div[data-testid="stMetricValue"] {
     background: #131926;
     border: 1px solid rgba(148, 163, 184, 0.16);
     border-radius: 12px;
-    padding: 14px 16px;
-    margin-bottom: 16px;
+    padding: 16px 18px;
+    margin-bottom: 18px;
 }
 
 .fpl-scroll-x {
@@ -131,7 +172,7 @@ button[data-baseweb="tab"] {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
     gap: 10px;
-    margin: 8px 0 14px 0;
+    margin: 8px 0 18px 0;
 }
 
 .fpl-transfer-card {
@@ -150,7 +191,7 @@ button[data-baseweb="tab"] {
     border: 1px solid rgba(148, 163, 184, 0.16);
     border-radius: 10px;
     padding: 10px 14px;
-    margin: 8px 0 14px 0;
+    margin: 8px 0 18px 0;
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -171,9 +212,9 @@ button[data-baseweb="tab"] {
         linear-gradient(180deg, #0D3321 0%, #092518 100%);
     border: 1px solid rgba(16, 185, 129, 0.28);
     border-radius: 12px;
-    padding: 14px 8px 12px 8px;
+    padding: 18px 12px 16px 12px;
     position: relative;
-    margin-bottom: 10px;
+    margin-bottom: 16px;
     width: 100%;
     box-sizing: border-box;
     overflow-x: auto;
@@ -183,8 +224,8 @@ button[data-baseweb="tab"] {
     display: flex;
     justify-content: center;
     align-items: center;
-    gap: 4px;
-    margin: 8px 0;
+    gap: 10px;
+    margin: 10px 0;
     width: 100%;
     position: relative;
     z-index: 1;
@@ -193,11 +234,12 @@ button[data-baseweb="tab"] {
 .fpl-bench-wrap {
     background: #131926;
     border: 1px solid rgba(148, 163, 184, 0.16);
-    border-radius: 10px;
-    padding: 10px 8px 8px 8px;
+    border-radius: 12px;
+    padding: 14px 12px 12px 12px;
     display: flex;
     justify-content: center;
-    gap: 6px;
+    gap: 12px;
+    margin-bottom: 22px;
     width: 100%;
     box-sizing: border-box;
     overflow-x: auto;
@@ -226,6 +268,12 @@ button[data-baseweb="tab"] {
     box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
     box-sizing: border-box;
     margin: 2px 3px;
+    transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.fpl-card:hover {
+    transform: translateY(-2px);
+    border-color: rgba(16, 185, 129, 0.45);
 }
 
 .fpl-card-badge {
@@ -270,12 +318,15 @@ button[data-baseweb="tab"] {
 
 /* Mobile refinements */
 @media (max-width: 768px) {
+    section[data-testid="stMain"] .block-container,
+    section.stMain .stMainBlockContainer,
     .main .block-container,
     .block-container,
     .stMainBlockContainer {
-        padding-top: 0.7rem !important;
-        padding-left: 0.55rem !important;
-        padding-right: 0.55rem !important;
+        padding-top: 4.5rem !important;
+        padding-left: 0.65rem !important;
+        padding-right: 0.65rem !important;
+        padding-bottom: 2rem !important;
     }
     div[data-testid="stMetricValue"] {
         font-size: 1.15rem !important;
@@ -299,27 +350,57 @@ button[data-baseweb="tab"] {
         min-width: 0;
         padding: 8px 10px;
     }
+    .fpl-roadmap-wrap {
+        padding: 12px !important;
+        margin-bottom: 14px !important;
+    }
+    .fpl-scroll-x {
+        scroll-snap-type: x mandatory;
+    }
     .fpl-roadmap-card {
         min-width: 155px;
         flex: 0 0 auto;
         scroll-snap-align: start;
     }
+    .fpl-gw-meta {
+        gap: 6px !important;
+        margin: 4px 0 12px 0 !important;
+    }
+    .fpl-gw-pill {
+        flex: 1 1 auto;
+        text-align: center;
+        font-size: 11px !important;
+        padding: 5px 8px !important;
+        border-radius: 8px !important;
+    }
+    .fpl-sublabel {
+        font-size: 11px !important;
+        margin: 12px 0 6px 0 !important;
+    }
+    .fpl-section-gap {
+        margin: 20px 0 14px 0 !important;
+    }
+    [data-testid="stMain"] div[data-testid="stExpander"] {
+        margin: 8px 0 14px 0 !important;
+    }
     button[data-baseweb="tab"] {
         font-size: 0.82rem !important;
-        padding: 8px 10px !important;
-        min-height: 40px !important;
+        padding: 8px 11px !important;
+        min-height: 42px !important;
     }
     .fpl-pitch {
-        padding: 10px 4px 8px 4px;
+        padding: 12px 6px 10px 6px !important;
+        margin-bottom: 12px !important;
         overflow-x: hidden;
     }
     .fpl-pitch-row {
-        gap: 3px !important;
-        margin: 6px 0 !important;
+        gap: 4px !important;
+        margin: 7px 0 !important;
     }
     .fpl-bench-wrap {
         gap: 4px !important;
         padding: 8px 4px 6px 4px !important;
+        margin-bottom: 16px !important;
         overflow-x: hidden;
     }
     .fpl-bench-slot {
@@ -328,45 +409,80 @@ button[data-baseweb="tab"] {
         flex: 1 1 0 !important;
     }
     .fpl-card {
+        flex: 1 1 0 !important;
         min-width: 0 !important;
-        max-width: 19.5% !important;
-        width: 100%;
-        padding: 5px 2px 3px 2px !important;
+        max-width: 78px !important;
+        width: auto !important;
+        padding: 8px 3px 4px 3px !important;
         margin: 1px 0 !important;
     }
     .fpl-bench-slot .fpl-card {
         max-width: 100% !important;
+        width: 100% !important;
     }
     .fpl-card .card-name {
-        font-size: 9px !important;
-        padding: 0 1px !important;
+        font-size: 9.5px !important;
+        padding: 0 2px !important;
     }
     .fpl-card .card-fix {
-        font-size: 7.5px !important;
+        font-size: 8px !important;
         gap: 2px !important;
     }
     .fpl-card .card-xp {
         font-size: 8.5px !important;
-        padding: 1px 0 !important;
+        padding: 1.5px 0 !important;
     }
     .fpl-card-badge {
         font-size: 7px !important;
         padding: 0 3px !important;
     }
+    .fpl-transfer-card {
+        padding: 9px 10px !important;
+        gap: 4px !important;
+    }
+    .fpl-transfer-card .mono-num {
+        font-size: 10px !important;
+        white-space: nowrap;
+    }
+    .fpl-ticker-table {
+        min-width: 420px !important;
+        font-size: 11px !important;
+    }
+    .fpl-ticker-table th,
+    .fpl-ticker-table td {
+        padding: 6px 5px !important;
+    }
 }
 
 @media (max-width: 640px) {
+    [data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap !important;
+        gap: 8px !important;
+    }
     [data-testid="column"],
     [data-testid="stColumn"] {
         min-width: 100% !important;
         flex: 1 1 100% !important;
         margin-bottom: 6px !important;
     }
+    .fpl-topbar {
+        padding: 11px !important;
+        margin-bottom: 14px !important;
+    }
+    .fpl-cap-grid {
+        grid-template-columns: 1fr !important;
+        gap: 8px !important;
+    }
+    .fpl-roll-card {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 4px;
+    }
     .fpl-transfer-grid {
         grid-template-columns: 1fr !important;
     }
     button[kind] {
-        min-height: 40px !important;
+        min-height: 44px !important;
     }
 }
 
@@ -460,8 +576,8 @@ section[data-testid="stSidebar"] button[kind="secondary"]:hover {
 .fpl-cap-grid {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-    margin: 4px 0 12px 0;
+    gap: 10px;
+    margin: 0 0 18px 0;
 }
 
 .fpl-cap-card {
@@ -562,6 +678,29 @@ def render_sidebar_section(title: str):
         f'<div class="fpl-sb-section">{html.escape(title)}</div>',
         unsafe_allow_html=True,
     )
+
+
+def render_gw_meta_bar(plan: dict):
+    """แถบสรุปสถานะรายสัปดาห์แบบ Pill แทนข้อความธรรมดา"""
+    chip_pill = (
+        f'<span class="fpl-gw-pill" style="border-color:rgba(16,185,129,0.45); color:#6EE7B7;">ชิป: <strong>{html.escape(plan["chip"])}</strong></span>'
+        if plan.get("chip")
+        else ""
+    )
+    st.markdown(
+        f'<div class="fpl-gw-meta">'
+        f'<span class="fpl-gw-pill">Free Transfers: <strong class="mono-num" style="color:#F8FAFC;">{plan["ft_available"]}</strong></span>'
+        f'<span class="fpl-gw-pill">เงินคงคลัง: <strong class="mono-num" style="color:#F8FAFC;">£{plan["bank_remaining"]:.1f}M</strong></span>'
+        f'<span class="fpl-gw-pill">คาดการณ์: <strong class="mono-num" style="color:#34D399;">{plan["total_xp"]:.1f} xP</strong></span>'
+        f'{chip_pill}'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_section_divider():
+    """เส้นคั่นและระยะห่างระหว่างกลุ่มเนื้อหาหลัก"""
+    st.markdown('<div class="fpl-section-gap"></div>', unsafe_allow_html=True)
 
 
 def _parse_next_fixture(fix_str: str) -> tuple[str, str]:
@@ -876,7 +1015,7 @@ def render_pitch_view(plan: dict, locked_ids: list = None):
     if chip == "BB":
         formation_caption = "Bench Boost Active — นับคะแนนครบทั้ง 15 คน"
     else:
-        formation_caption = f"ระบบการเล่น: **{len(defs)}-{len(mids)}-{len(fwds)}**"
+        formation_caption = f'ระบบการเล่น: <strong style="color:#E2E8F0;">{len(defs)}-{len(mids)}-{len(fwds)}</strong>'
 
     def make_row(row_players):
         if not row_players:
@@ -900,7 +1039,7 @@ def render_pitch_view(plan: dict, locked_ids: list = None):
         """
     ).strip()
 
-    st.caption(formation_caption)
+    st.markdown(f'<div class="fpl-sublabel"><span>{formation_caption}</span></div>', unsafe_allow_html=True)
     st.markdown(pitch_html, unsafe_allow_html=True)
 
     if chip != "BB" and bench:
@@ -920,7 +1059,7 @@ def render_pitch_view(plan: dict, locked_ids: list = None):
 </div>
             """
         ).strip()
-        st.caption("ม้านั่งสำรอง (เรียงตามลำดับ Auto-Sub)")
+        st.markdown('<div class="fpl-sublabel"><span>ม้านั่งสำรอง (เรียงตามลำดับ Auto-Sub)</span></div>', unsafe_allow_html=True)
         st.markdown(bench_html, unsafe_allow_html=True)
 
 
@@ -1032,7 +1171,7 @@ def render_top_captains(plan: dict):
             f'</div>'
         )
 
-    st.caption("ตัวเลือกกัปตัน Top 3 ประจำสัปดาห์")
+    st.markdown('<div class="fpl-sublabel"><span>ตัวเลือกกัปตัน Top 3 ประจำสัปดาห์</span></div>', unsafe_allow_html=True)
     st.markdown(f'<div class="fpl-cap-grid">{"".join(cards_html)}</div>', unsafe_allow_html=True)
 
 

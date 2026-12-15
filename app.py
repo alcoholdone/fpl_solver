@@ -12,7 +12,7 @@ if not hasattr(fpl_api, "fetch_fpl_global_market"):
     importlib.reload(fpl_api)
 if not hasattr(optimizer, "run_sensitivity_analysis"):
     importlib.reload(optimizer)
-if not hasattr(ui_components, "render_top_bar"):
+if not hasattr(ui_components, "render_gw_meta_bar"):
     importlib.reload(ui_components)
 
 from config import MY_TEAM_ID, MAX_PLAYERS_PER_TEAM
@@ -28,12 +28,15 @@ from ui_components import (
     render_sidebar_brand,
     render_sidebar_section,
     render_top_bar,
+    render_gw_meta_bar,
+    render_section_divider,
     render_strategic_roadmap,
     render_transfer_cards,
     render_top_captains,
     render_pitch_view,
     render_chip_advisor,
     render_fixture_ticker,
+    _parse_next_fixture,
 )
 
 st.set_page_config(
@@ -416,25 +419,22 @@ try:
         for idx, plan in enumerate(plans):
             gw = plan["gw"]
             with gw_tabs[idx]:
-                st.caption(
-                    f"Free Transfers: **{plan['ft_available']}** · เงินคงคลังหลังจบสัปดาห์: **£{plan['bank_remaining']:.1f}M** · คาดการณ์: **{plan['total_xp']:.1f} xP**"
-                )
-
+                render_gw_meta_bar(plan)
                 render_transfer_cards(plan)
                 render_top_captains(plan)
                 render_pitch_view(plan, locked_ids)
 
+        render_section_divider()
         with st.expander("ทดสอบความเสถียรของแผน (Sensitivity / Robustness Check)", expanded=False):
             st.caption(
                 "จำลองความผันผวนของ xP ตามโอกาสลงสนาม (xMins) หลายรอบ เพื่อดูว่าแผนการย้ายตัวและกัปตันใดชนะบ่อยที่สุด ลดโอกาส Overfit กับตัวเลขคาดการณ์ชุดเดียว"
             )
-            sim_col1, sim_col2, sim_col3 = st.columns([2, 2, 1.5])
+            sim_col1, sim_col2, sim_col3 = st.columns([2, 2, 1.5], vertical_alignment="bottom")
             with sim_col1:
                 sim_runs = st.slider("จำนวนรอบจำลอง", min_value=5, max_value=20, value=10, step=5)
             with sim_col2:
                 sim_noise = st.slider("ระดับความผันผวน (Noise)", min_value=0.5, max_value=1.5, value=1.0, step=0.25)
             with sim_col3:
-                st.write("")
                 run_sim_clicked = st.button("เริ่มทดสอบความเสถียร", type="primary", width="stretch")
 
             sim_context_key = (
@@ -503,6 +503,7 @@ try:
                     for m in sim_res["top_moves"]
                 ])
                 st.dataframe(moves_df, hide_index=True, width="stretch")
+                st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
 
                 bs_col1, bs_col2 = st.columns(2)
                 with bs_col1:
@@ -520,6 +521,7 @@ try:
                     ])
                     st.dataframe(sells_df, hide_index=True, width="stretch")
 
+                st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
                 st.markdown("**กัปตันที่ถูกเลือกบ่อยสุด**")
                 caps_df = pd.DataFrame([
                     {"กัปตัน": c["captain"], "จำนวนครั้ง": c["count"], "ความถี่ (%)": c["pct"]}
@@ -528,6 +530,7 @@ try:
                 st.dataframe(caps_df, hide_index=True, width="stretch")
 
                 if forced_chip in ("WC", "FH") and sim_res.get("squad_psb"):
+                    st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
                     st.markdown("**ความถี่นักเตะติดทีม (Squad PSB%)**")
                     psb_df = pd.DataFrame([
                         {
@@ -549,20 +552,22 @@ try:
         overview_list = []
         for p in sorted_squad:
             total_horizon_xp = round(sum(p["xp_by_gw"].get(gw, 0.0) for gw in target_gws), 2)
+            news_txt = (p.get("news") or "").strip()
+            status_txt = f"{p['risk']} · {news_txt}" if news_txt else p["risk"]
             row = {
                 "ตำแหน่ง": p["position"],
                 "ชื่อ": p["web_name"],
                 "ทีม": p["team"],
-                "ราคาขาย": f"£{p['sell_price']:.1f}M",
+                "ขาย": f"£{p['sell_price']:.1f}M",
                 "xMins": f"{p['xmins']} น.",
-                "ความเสี่ยง": p["risk"],
-                "ข่าว/สถานะ": p.get("news") or "-",
+                "สถานะ": status_txt,
                 "ฟอร์ม": p["form"],
-                f"xP รวม ({len(target_gws)} นัด)": total_horizon_xp,
             }
             for gw in target_gws:
-                row[f"GW {gw}"] = p["fixtures"].get(gw, "-")
-                row[f"GW {gw} xP"] = p["xp_by_gw"].get(gw, 0.0)
+                fix_short, _ = _parse_next_fixture(p["fixtures"].get(gw, "-"))
+                gw_xp = p["xp_by_gw"].get(gw, 0.0)
+                row[f"GW {gw}"] = f"{fix_short} · {gw_xp:.1f}"
+            row[f"รวม {len(target_gws)} นัด"] = total_horizon_xp
             overview_list.append(row)
 
         st.dataframe(pd.DataFrame(overview_list), width="stretch", hide_index=True)
