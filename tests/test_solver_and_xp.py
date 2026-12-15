@@ -14,7 +14,7 @@ from fpl_api import (
     fetch_minileague_eo,
     fetch_user_chips_status,
 )
-from optimizer import _build_mip_solver, solve_multi_period_fpl
+from optimizer import _build_mip_solver, solve_multi_period_fpl, solve_multi_period_fpl_alternatives
 
 
 def _make_player(
@@ -588,12 +588,17 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
                 # ถือตั้งแต่ต้น: ราคาตลาด 6.5 แต่ราคาขายติดกำไรได้แค่ 6.0
                 p["buy_price"] = 6.5
                 p["sell_price"] = 6.0
-                p["xp_by_gw"] = {10: 0.0, 11: 25.0, 12: 0.0}
+                p["xp_by_gw"] = {10: 0.0, 11: 30.0, 12: 0.0}
+            elif p["id"] in (9, 10, 11, 12):
+                # ตัวอื่นในทีมมีราคาขาย 4.5 และแต้มสูง จึงไม่สามารถใช้ขายแทน id=8 เพื่อซื้อ id=18 (6.3) ได้
+                p["buy_price"] = 4.5
+                p["sell_price"] = 4.5
+                p["xp_by_gw"] = {10: 15.0, 11: 15.0, 12: 15.0}
             elif p["id"] == 18:
-                # ตัวตลาดราคา 6.0 ที่จะสลับเข้า-ออกกับ id=8
-                p["buy_price"] = 6.0
-                p["sell_price"] = 6.0
-                p["xp_by_gw"] = {10: 25.0, 11: 0.0, 12: 25.0}
+                # ตัวตลาดราคา 6.3 ที่จะสลับเข้า-ออกกับ id=8
+                p["buy_price"] = 6.3
+                p["sell_price"] = 6.3
+                p["xp_by_gw"] = {10: 30.0, 11: 0.0, 12: 30.0}
             elif p["in_initial_team"] == 0:
                 p["xp_by_gw"] = {10: 0.0, 11: 0.0, 12: 0.0}
 
@@ -609,21 +614,128 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
         )
         self.assertEqual({p["id"] for p in plans[0]["transfers_out"]}, {8})
         self.assertEqual({p["id"] for p in plans[0]["transfers_in"]}, {18})
-        self.assertAlmostEqual(plans[0]["bank_remaining"], 0.5, places=2)
+        self.assertAlmostEqual(plans[0]["bank_remaining"], 0.2, places=2)
 
         self.assertEqual({p["id"] for p in plans[1]["transfers_out"]}, {18})
         self.assertEqual({p["id"] for p in plans[1]["transfers_in"]}, {8})
         self.assertAlmostEqual(plans[1]["bank_remaining"], 0.0, places=2)
 
-        # ขาย id=8 รอบที่สองใน GW12 ต้องได้ราคาตลาดเต็ม (6.5) ไม่ใช่ sell_price เดิม (6.0)
+        # ขาย id=8 รอบที่สองใน GW12 ต้องได้ราคาตลาดเต็ม (6.5) ไม่ใช่ sell_price เดิม (6.0) มิฉะนั้นงบจะไม่พอซื้อ id=18 (6.3)
         self.assertEqual({p["id"] for p in plans[2]["transfers_out"]}, {8})
         self.assertEqual({p["id"] for p in plans[2]["transfers_in"]}, {18})
-        self.assertAlmostEqual(plans[2]["bank_remaining"], 0.5, places=2)
+        self.assertAlmostEqual(plans[2]["bank_remaining"], 0.2, places=2)
 
     def test_highs_solver_is_selected(self):
         solver = _build_mip_solver()
         self.assertIsInstance(solver, pulp.HiGHS)
         self.assertTrue(solver.available())
+
+    def test_diminishing_ft_value_prefers_rolling_at_1ft_over_5ft(self):
+        players, my_ids = _build_base_universe(gws=(10,))
+        for p in players:
+            if p["id"] == 8:
+                p["xp_by_gw"] = {10: 5.0}
+            elif p["id"] == 18:
+                # ส่วนต่าง +0.6 xP: มากกว่า FT_USE_PENALTY (0.2) แต่น้อยกว่ามูลค่าเก็บ FT จาก 1->2 (2.0)
+                p["xp_by_gw"] = {10: 5.6}
+            elif p["in_initial_team"] == 0:
+                p["xp_by_gw"] = {10: 0.0}
+
+        # มี 1 FT: การ Roll FT ได้มูลค่า +2.0 ชนะส่วนต่างสุทธิ +0.4 (0.6 - 0.2) -> ไม่ย้ายตัว
+        plans_1ft = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=2.0,
+            initial_ft=1,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+        )
+        self.assertEqual(len(plans_1ft[0]["transfers_in"]), 0)
+
+        # มี 5 FT (เต็มเพดานแล้ว): การ Roll ไม่ได้มูลค่าเพิ่ม (0.0) -> ยอมย้ายตัวเอา +0.4 xP
+        plans_5ft = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=2.0,
+            initial_ft=5,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+        )
+        self.assertEqual({p["id"] for p in plans_5ft[0]["transfers_in"]}, {18})
+
+    def test_explicit_bench_ordering_assigns_highest_xp_to_sub1(self):
+        players, my_ids = _build_base_universe(gws=(10,))
+        # กำหนดให้ 11 ตัวจริง (GKP 1 คน, DEF 4 คน, MID 4 คน, FWD 2 คน) มี xP สูง (>= 8.0)
+        # และสำรองเอาต์ฟิลด์ 3 คน (DEF id=7, MID id=12, FWD id=15) มี xP เรียงกันชัด (5.0, 3.0, 1.0)
+        starter_ids = {1, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14}
+        bench_xp_map = {2: 2.0, 7: 3.0, 12: 5.0, 15: 1.0}
+        for p in players:
+            if p["id"] in starter_ids:
+                p["xp_by_gw"] = {10: 8.0}
+            elif p["id"] in bench_xp_map:
+                p["xp_by_gw"] = {10: bench_xp_map[p["id"]]}
+            elif p["in_initial_team"] == 0:
+                p["xp_by_gw"] = {10: 0.0}
+
+        plans = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=0.0,
+            initial_ft=1,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+        )
+        bench = plans[0]["bench"]
+        self.assertEqual(len(bench), 4)
+        self.assertEqual(bench[0]["pos_id"], 1)
+        self.assertEqual([p["xp_by_gw"][10] for p in bench[1:]], [5.0, 3.0, 1.0])
+
+    def test_top_k_alternatives_returns_distinct_gw1_moves_in_order(self):
+        players, my_ids = _build_base_universe(gws=(10, 11))
+        alts = solve_multi_period_fpl_alternatives(
+            players,
+            my_ids,
+            bank=2.0,
+            initial_ft=1,
+            target_gws=[10, 11],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+            num_alternatives=3,
+        )
+        self.assertEqual(len(alts), 3)
+        self.assertGreaterEqual(alts[0]["objective_score"], alts[1]["objective_score"])
+        self.assertGreaterEqual(alts[1]["objective_score"], alts[2]["objective_score"])
+        signatures = [
+            (
+                frozenset(p["id"] for p in alt["plans"][0]["transfers_in"]),
+                frozenset(p["id"] for p in alt["plans"][0]["transfers_out"]),
+            )
+            for alt in alts
+        ]
+        self.assertEqual(len(set(signatures)), 3)
+
+    def test_top_k_alternatives_stops_gracefully_when_no_more_feasible(self):
+        players, my_ids = _build_base_universe(gws=(10,))
+        alts = solve_multi_period_fpl_alternatives(
+            players,
+            my_ids,
+            bank=0.0,
+            initial_ft=1,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            locked_player_ids=my_ids,
+            max_hits_per_gw=0,
+            num_alternatives=3,
+        )
+        self.assertEqual(len(alts), 1)
 
 
 if __name__ == "__main__":

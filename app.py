@@ -10,7 +10,7 @@ import ui_components
 # ป้องกันปัญหา Stale Cache ใน sys.modules ของ Streamlit Cloud เมื่อมีการ Deploy โค้ดใหม่
 if not hasattr(fpl_api, "fetch_fpl_global_market"):
     importlib.reload(fpl_api)
-if not hasattr(optimizer, "solve_multi_period_fpl"):
+if not hasattr(optimizer, "solve_multi_period_fpl_alternatives"):
     importlib.reload(optimizer)
 if not hasattr(ui_components, "render_top_bar"):
     importlib.reload(ui_components)
@@ -22,7 +22,7 @@ from fpl_api import (
     fetch_minileague_eo,
     FPLGameUpdatingError,
 )
-from optimizer import solve_multi_period_fpl
+from optimizer import solve_multi_period_fpl_alternatives
 from ui_components import (
     inject_custom_css,
     render_sidebar_brand,
@@ -124,6 +124,14 @@ with model_box:
         )
         xg_slider = st.slider("น้ำหนักเกมรุก (xG & xA)", 0.5, 2.0, 1.10, 0.05)
         cs_slider = st.slider("น้ำหนักเกมรับ (Clean Sheet)", 0.0, 2.0, 0.90, 0.05)
+        num_alternatives_slider = st.slider(
+            "จำนวนแผนทางเลือก (Top-K)",
+            min_value=1,
+            max_value=3,
+            value=1,
+            step=1,
+            help="สร้างแผนทางเลือกเพิ่มเติม (1–3 แผน) เพื่อเปรียบเทียบกลยุทธ์การย้ายตัวใน GW แรก",
+        )
 
 if input_team_id <= 0:
     st.info("กรอก **Team ID** ในแถบด้านซ้าย (บนมือถือแตะปุ่มเมนู `>` มุมซ้ายบน) หรือเปิดลิงก์แบบ `?team=XXXXXX` เพื่อเริ่มวิเคราะห์ทีมของคุณ")
@@ -310,7 +318,7 @@ try:
     # แก้สมการหาแผนที่ดีที่สุดก่อนแสดงผล Top Bar & Tabs
     with st.spinner("กำลังคำนวณแผนการจัดทีมและย้ายตัวที่ดีที่สุด..."):
         try:
-            plans = solve_multi_period_fpl(
+            alternatives = solve_multi_period_fpl_alternatives(
                 players,
                 my_team_ids,
                 custom_bank,
@@ -327,10 +335,37 @@ try:
                 liked_team_ids=liked_team_ids,
                 banned_team_ids=banned_team_ids,
                 min_per_liked_team=min_per_liked_team,
+                num_alternatives=num_alternatives_slider,
             )
         except ValueError as solve_err:
             st.error(f"ไม่สามารถจัดทีมตามเงื่อนไขที่เลือกได้: {solve_err}")
             st.stop()
+
+    selected_alt_idx = 0
+    if len(alternatives) > 1:
+        best_obj = alternatives[0]["objective_score"]
+        with st.expander("เปรียบเทียบแผนทางเลือก (Top-K)", expanded=True):
+            alt_rows = [
+                {
+                    "อันดับ": f"แผน #{alt['rank']}",
+                    "แผน GW แรก": alt["gw1_summary"],
+                    "xP รวม Horizon": alt["total_horizon_xp"],
+                    "Objective Score": alt["objective_score"],
+                    "ส่วนต่าง Obj": round(alt["objective_score"] - best_obj, 2),
+                }
+                for alt in alternatives
+            ]
+            st.dataframe(pd.DataFrame(alt_rows), use_container_width=True, hide_index=True)
+            alt_labels = [f"แผน #{alt['rank']} · {alt['gw1_summary']}" for alt in alternatives]
+            selected_label = st.radio(
+                "เลือกแผนที่ต้องการดูรายละเอียด:",
+                options=alt_labels,
+                horizontal=True,
+                key="selected_alternative_plan",
+            )
+            selected_alt_idx = alt_labels.index(selected_label) if selected_label in alt_labels else 0
+
+    plans = alternatives[selected_alt_idx]["plans"]
 
     # TOP SUMMARY BAR
     render_top_bar(

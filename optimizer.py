@@ -9,6 +9,9 @@ from config import (
     STARTING_XI_SIZE,
     FT_ROLL_VALUE,
     ITB_VALUE,
+    FT_VALUE_BY_STATE,
+    FT_USE_PENALTY,
+    BENCH_WEIGHTS,
     CAPTAIN_DEF_CONFLICT_PENALTY,
 )
 
@@ -125,6 +128,48 @@ def solve_multi_period_fpl(
     banned_team_ids: list = None,
     min_per_liked_team: int = 1,
 ):
+    """คำนวณแผนที่ดีที่สุดเพียง 1 แผน (คง signature เดิมเพื่อ backward-compatibility)"""
+    alternatives = solve_multi_period_fpl_alternatives(
+        players=players,
+        my_player_ids=my_player_ids,
+        bank=bank,
+        initial_ft=initial_ft,
+        target_gws=target_gws,
+        chips_available=chips_available,
+        enable_chips=enable_chips,
+        locked_player_ids=locked_player_ids,
+        banned_player_ids=banned_player_ids,
+        dgw_bgw_info=dgw_bgw_info,
+        max_hits_per_gw=max_hits_per_gw,
+        allowed_chips=allowed_chips,
+        forced_chip=forced_chip,
+        liked_team_ids=liked_team_ids,
+        banned_team_ids=banned_team_ids,
+        min_per_liked_team=min_per_liked_team,
+        num_alternatives=1,
+    )
+    return alternatives[0]["plans"]
+
+
+def solve_multi_period_fpl_alternatives(
+    players,
+    my_player_ids,
+    bank,
+    initial_ft,
+    target_gws,
+    chips_available: dict,
+    enable_chips: bool = True,
+    locked_player_ids: list = None,
+    banned_player_ids: list = None,
+    dgw_bgw_info: dict = None,
+    max_hits_per_gw: int = None,
+    allowed_chips: list = None,
+    forced_chip: str = None,
+    liked_team_ids: list = None,
+    banned_team_ids: list = None,
+    min_per_liked_team: int = 1,
+    num_alternatives: int = 1,
+) -> list[dict]:
     locked_ids = set(locked_player_ids or [])
     liked_team_set = set(liked_team_ids or [])
     banned_team_set = set(banned_team_ids or []) - liked_team_set
@@ -183,6 +228,7 @@ def solve_multi_period_fpl(
     squad_vars = {}
     perm_squad_vars = {}
     start_vars = {}
+    bench_vars = {}
     cap_vars = {}
     vice_vars = {}
     tin_vars = {}
@@ -195,6 +241,11 @@ def solve_multi_period_fpl(
             squad_vars[(pid, gw)] = pulp.LpVariable(f"squad_{pid}_{gw}", cat="Binary")
             perm_squad_vars[(pid, gw)] = pulp.LpVariable(f"perm_{pid}_{gw}", cat="Binary")
             start_vars[(pid, gw)] = pulp.LpVariable(f"start_{pid}_{gw}", cat="Binary")
+            if p["pos_id"] == 1:
+                bench_vars[(pid, gw, 0)] = pulp.LpVariable(f"bench_{pid}_{gw}_0", cat="Binary")
+            else:
+                for slot in (1, 2, 3):
+                    bench_vars[(pid, gw, slot)] = pulp.LpVariable(f"bench_{pid}_{gw}_{slot}", cat="Binary")
             cap_vars[(pid, gw)] = pulp.LpVariable(f"cap_{pid}_{gw}", cat="Binary")
             vice_vars[(pid, gw)] = pulp.LpVariable(f"vice_{pid}_{gw}", cat="Binary")
             tin_vars[(pid, gw)] = pulp.LpVariable(f"tin_{pid}_{gw}", cat="Binary")
@@ -254,29 +305,65 @@ def solve_multi_period_fpl(
             for p in filtered_players:
                 tc_active[(p["id"], gw)] = pulp.LpVariable(f"tc_{p['id']}_{gw}", cat="Binary")
 
-    # 3. ตัวแปร Free Transfers และ Hits
-    ft_vars = {gw: pulp.LpVariable(f"ft_{gw}", lowBound=1, upBound=MAX_FREE_TRANSFERS) for gw in target_gws}
-    rem_ft_vars = {gw: pulp.LpVariable(f"rem_ft_{gw}", lowBound=0, upBound=MAX_FREE_TRANSFERS) for gw in target_gws}
+    # 3. ตัวแปร Free Transfers (Exact State 0..5 + Diminishing Value) และ Hits
+    num_gws = len(target_gws)
+    ft_states = list(range(MAX_FREE_TRANSFERS + 1))
+    ft_vars = {
+        k: pulp.LpVariable(
+            f"ft_{k}",
+            lowBound=(0 if k == 0 else 1),
+            upBound=MAX_FREE_TRANSFERS,
+            cat="Integer",
+        )
+        for k in range(num_gws + 1)
+    }
+    ft_state_vars = {
+        (k, s): pulp.LpVariable(f"ft_state_{k}_{s}", cat="Binary")
+        for k in range(num_gws + 1)
+        for s in ft_states
+    }
+    tr_count_vars = {
+        gw: pulp.LpVariable(f"trc_{gw}", lowBound=0, upBound=TOTAL_SQUAD_SIZE, cat="Integer")
+        for gw in target_gws
+    }
     hits_vars = {gw: pulp.LpVariable(f"hits_{gw}", lowBound=0, cat="Integer") for gw in target_gws}
-    has_hits_vars = {gw: pulp.LpVariable(f"has_hits_{gw}", cat="Binary") for gw in target_gws}
+    ft_above_ub = {gw: pulp.LpVariable(f"ft_above_{gw}", cat="Binary") for gw in target_gws}
+    ft_below_lb = {gw: pulp.LpVariable(f"ft_below_{gw}", cat="Binary") for gw in target_gws}
 
     # 4. ตัวแปร Dynamic Bank Balance
     bank_vars = {gw: pulp.LpVariable(f"bank_{gw}", lowBound=0.0) for gw in target_gws}
 
-    prob += ft_vars[target_gws[0]] == initial_ft
+    clamped_initial_ft = max(0, min(MAX_FREE_TRANSFERS, int(initial_ft)))
+    prob += ft_vars[0] == clamped_initial_ft
 
-    # 5. Objective Function พร้อม Dynamic Hurdle Rates และ FT Roll Value
+    for k in range(num_gws + 1):
+        prob += pulp.lpSum([ft_state_vars[(k, s)] for s in ft_states]) == 1
+        prob += ft_vars[k] == pulp.lpSum([s * ft_state_vars[(k, s)] for s in ft_states])
+
+    ft_cum_values = {0: 0.0}
+    for s in range(1, MAX_FREE_TRANSFERS + 1):
+        ft_cum_values[s] = ft_cum_values[s - 1] + FT_VALUE_BY_STATE.get(s, FT_ROLL_VALUE)
+    ft_val_expr = {
+        k: pulp.lpSum([ft_cum_values[s] * ft_state_vars[(k, s)] for s in ft_states])
+        for k in range(num_gws + 1)
+    }
+
+    # 5. Objective Function พร้อม Dynamic Hurdle Rates, Explicit Bench Order และ Diminishing FT Value
     objective_terms = []
     for idx, gw in enumerate(target_gws):
         discount = DISCOUNT_FACTOR ** idx
 
         gw_points = pulp.lpSum([
-            start_vars[(p["id"], gw)] * p["xp_by_gw"][gw]
-            + cap_vars[(p["id"], gw)] * p["xp_by_gw"][gw]
-            + 0.10 * vice_vars[(p["id"], gw)] * p["xp_by_gw"][gw]
-            + (
-                0.12 if p.get("xmins_by_gw", {}).get(gw, p.get("xmins", 0)) >= 45.0 else 0.02
-            ) * (squad_vars[(p["id"], gw)] - start_vars[(p["id"], gw)]) * p["xp_by_gw"][gw]
+            (
+                start_vars[(p["id"], gw)]
+                + cap_vars[(p["id"], gw)]
+                + 0.10 * vice_vars[(p["id"], gw)]
+                + (
+                    BENCH_WEIGHTS[0] * bench_vars[(p["id"], gw, 0)]
+                    if p["pos_id"] == 1
+                    else pulp.lpSum([BENCH_WEIGHTS[slot] * bench_vars[(p["id"], gw, slot)] for slot in (1, 2, 3)])
+                )
+            ) * p["xp_by_gw"][gw]
             for p in filtered_players
         ])
 
@@ -327,7 +414,8 @@ def solve_multi_period_fpl(
         effective_hit_penalty = max(HIT_PENALTY_COST, 6.5)
         gw_net_points = (
             gw_points
-            + (0.001 * ft_vars[gw])
+            + (ft_val_expr[idx + 1] - ft_val_expr[idx])
+            - (FT_USE_PENALTY * tr_count_vars[gw])
             + (ITB_VALUE * bank_vars[gw])
             - (effective_hit_penalty * hits_vars[gw])
             - chip_penalties
@@ -336,9 +424,6 @@ def solve_multi_period_fpl(
             - cap_def_penalty
         )
         objective_terms.append(discount * gw_net_points)
-
-    # มูลค่าแฝงของการเก็บ Free Transfer ข้าม Horizon
-    objective_terms.append((DISCOUNT_FACTOR ** len(target_gws)) * FT_ROLL_VALUE * rem_ft_vars[target_gws[-1]])
 
     prob += pulp.lpSum(objective_terms)
 
@@ -460,9 +545,12 @@ def solve_multi_period_fpl(
         else:
             prob += bank_vars[gw] == bank_vars[prev_gw] + sales_revenue - purchase_cost
 
-        # 11 ตัวจริง & กัปตัน
+        # 11 ตัวจริง, กัปตัน และลำดับตัวสำรอง
         is_bb = chip_vars[("BB", gw)] if "BB" in chip_types else 0
         prob += pulp.lpSum([start_vars[(p["id"], gw)] for p in filtered_players]) == STARTING_XI_SIZE + (4 * is_bb)
+        prob += pulp.lpSum([bench_vars[(p["id"], gw, 0)] for p in filtered_players if p["pos_id"] == 1]) == 1 - is_bb
+        for slot in (1, 2, 3):
+            prob += pulp.lpSum([bench_vars[(p["id"], gw, slot)] for p in filtered_players if p["pos_id"] != 1]) == 1 - is_bb
 
         prob += pulp.lpSum([start_vars[(p["id"], gw)] for p in filtered_players if p["pos_id"] == 1]) >= 1
         prob += pulp.lpSum([start_vars[(p["id"], gw)] for p in filtered_players if p["pos_id"] == 1]) <= 1 + is_bb
@@ -478,33 +566,43 @@ def solve_multi_period_fpl(
 
         for p in filtered_players:
             pid = p["id"]
-            prob += start_vars[(pid, gw)] <= squad_vars[(pid, gw)]
+            if p["pos_id"] == 1:
+                prob += start_vars[(pid, gw)] + bench_vars[(pid, gw, 0)] == squad_vars[(pid, gw)]
+            else:
+                prob += (
+                    start_vars[(pid, gw)]
+                    + bench_vars[(pid, gw, 1)]
+                    + bench_vars[(pid, gw, 2)]
+                    + bench_vars[(pid, gw, 3)]
+                    == squad_vars[(pid, gw)]
+                )
             prob += cap_vars[(pid, gw)] <= start_vars[(pid, gw)]
             prob += vice_vars[(pid, gw)] <= start_vars[(pid, gw)]
             prob += cap_vars[(pid, gw)] + vice_vars[(pid, gw)] <= 1
 
-            if "BB" in chip_types:
-                prob += start_vars[(pid, gw)] >= squad_vars[(pid, gw)] - (1 - chip_vars[("BB", gw)])
-
-        # Free Transfers & Hits (ตามกติกา 2024/25+: WC และ FH คงจำนวน FT เดิมไว้)
+        # Free Transfers & Hits (Exact Clamping [1, 5], กติกา 2024/25+: WC และ FH คงจำนวน FT เดิมไว้)
         total_in = pulp.lpSum([tin_vars[(p["id"], gw)] for p in filtered_players])
+        prob += tr_count_vars[gw] >= total_in - TOTAL_SQUAD_SIZE * is_wc
+        prob += tr_count_vars[gw] <= total_in
+        prob += tr_count_vars[gw] <= TOTAL_SQUAD_SIZE * (1 - is_wc)
 
-        prob += hits_vars[gw] >= (total_in - ft_vars[gw]) - (20 * is_wc) - (20 * is_fh)
-        prob += hits_vars[gw] <= 20 * has_hits_vars[gw]
-
+        prob += hits_vars[gw] >= tr_count_vars[gw] - ft_vars[idx]
         if max_hits_per_gw is not None:
             prob += hits_vars[gw] <= max_hits_per_gw
 
-        prob += rem_ft_vars[gw] <= ft_vars[gw] - total_in + (20 * has_hits_vars[gw]) + (20 * is_wc)
-        prob += rem_ft_vars[gw] <= MAX_FREE_TRANSFERS * (1 - has_hits_vars[gw]) + (MAX_FREE_TRANSFERS * is_wc)
-        prob += rem_ft_vars[gw] <= ft_vars[gw]
+        big_m = 20
+        raw_next_ft = ft_vars[idx] - tr_count_vars[gw] + 1 - is_wc - is_fh
+        prob += raw_next_ft >= (MAX_FREE_TRANSFERS + 1) - big_m * (1 - ft_above_ub[gw])
+        prob += raw_next_ft <= MAX_FREE_TRANSFERS + big_m * ft_above_ub[gw]
+        prob += raw_next_ft <= 0 + big_m * (1 - ft_below_lb[gw])
+        prob += raw_next_ft >= 1 - big_m * ft_below_lb[gw]
 
-        if prev_gw is not None:
-            prev_wc = chip_vars[("WC", prev_gw)] if "WC" in chip_types else 0
-            prev_fh = chip_vars[("FH", prev_gw)] if "FH" in chip_types else 0
-            prev_preserve = prev_wc + prev_fh
-            prob += ft_vars[gw] <= rem_ft_vars[prev_gw] + 1 + (10 * prev_preserve)
-            prob += ft_vars[gw] <= ft_vars[prev_gw] + (10 * (1 - prev_preserve))
+        prob += ft_vars[idx + 1] <= MAX_FREE_TRANSFERS + big_m * (1 - ft_above_ub[gw])
+        prob += ft_vars[idx + 1] >= MAX_FREE_TRANSFERS - big_m * (1 - ft_above_ub[gw])
+        prob += ft_vars[idx + 1] <= 1 + big_m * (1 - ft_below_lb[gw])
+        prob += ft_vars[idx + 1] >= 1 - big_m * (1 - ft_below_lb[gw])
+        prob += ft_vars[idx + 1] - raw_next_ft <= big_m * (ft_above_ub[gw] + ft_below_lb[gw])
+        prob += raw_next_ft - ft_vars[idx + 1] <= big_m * (ft_above_ub[gw] + ft_below_lb[gw])
 
     # Multiple-Sell Constraints: จำกัด tout_first ใช้ได้ครั้งเดียว และต้องเกิดก่อน tout_reg
     for pid in price_modified_ids:
@@ -513,139 +611,188 @@ def solve_multi_period_fpl(
             prob += tout_first_vars[(pid, gw)] + tout_reg_vars[(pid, gw)] <= 1
             prob += len(target_gws) * pulp.lpSum([tout_first_vars[(pid, g)] for g in target_gws[: idx + 1]]) >= pulp.lpSum([tout_reg_vars[(pid, g)] for g in target_gws[idx:]])
 
-    solver_cmd = _build_mip_solver(gap_rel=0.01, time_limit=20)
-    try:
-        prob.solve(solver_cmd)
-    except IndexError:
-        highs_model = getattr(prob, "solverModel", None)
-        model_status = highs_model.getModelStatus() if highs_model is not None else None
-        status_str = str(model_status) if model_status is not None else "Infeasible"
-        if "Infeasible" in status_str or "Unbounded" in status_str:
+    k_target = max(1, int(num_alternatives or 1))
+    alternatives = []
+    pos_quotas = {1: 2, 2: 5, 3: 5, 4: 3}
+
+    for iter_idx in range(k_target):
+        solver_cmd = _build_mip_solver(gap_rel=0.01, time_limit=(20 if iter_idx == 0 else 12))
+        solve_failed_status = None
+        try:
+            prob.solve(solver_cmd)
+        except IndexError:
+            highs_model = getattr(prob, "solverModel", None)
+            model_status = highs_model.getModelStatus() if highs_model is not None else None
+            solve_failed_status = str(model_status) if model_status is not None else "Infeasible"
+
+        if solve_failed_status is not None:
+            if iter_idx > 0:
+                break
+            if "Infeasible" in solve_failed_status or "Unbounded" in solve_failed_status:
+                raise ValueError(
+                    "ไม่สามารถจัดทีมตามเงื่อนไขได้ (Infeasible) — กรุณาตรวจสอบว่า Lock นักเตะเกินโควตา 3 คน/ทีม, "
+                    "เกินงบ, เกินจำนวนย้ายตัวฟรี (FT/Hits) หรือบังคับใช้ชิปที่ยังไม่เข้าเงื่อนไขหรือไม่"
+                )
+            raise ValueError(
+                f"Solver หยุดทำงานก่อนพบผลลัพธ์ (สถานะ: {solve_failed_status}) กรุณาลด Horizon หรือปรับผ่อนปรนเงื่อนไข"
+            )
+
+        status_name = pulp.LpStatus.get(prob.status, "Unknown")
+        if prob.status == pulp.LpStatusInfeasible or status_name in ("Infeasible", "Unbounded", "Undefined"):
+            if iter_idx > 0:
+                break
             raise ValueError(
                 "ไม่สามารถจัดทีมตามเงื่อนไขได้ (Infeasible) — กรุณาตรวจสอบว่า Lock นักเตะเกินโควตา 3 คน/ทีม, "
                 "เกินงบ, เกินจำนวนย้ายตัวฟรี (FT/Hits) หรือบังคับใช้ชิปที่ยังไม่เข้าเงื่อนไขหรือไม่"
             )
-        raise ValueError(
-            f"Solver หยุดทำงานก่อนพบผลลัพธ์ (สถานะ: {status_str}) กรุณาลด Horizon หรือปรับผ่อนปรนเงื่อนไข"
-        )
 
-    status_name = pulp.LpStatus.get(prob.status, "Unknown")
-    if prob.status == pulp.LpStatusInfeasible or status_name in ("Infeasible", "Unbounded", "Undefined"):
-        raise ValueError(
-            "ไม่สามารถจัดทีมตามเงื่อนไขได้ (Infeasible) — กรุณาตรวจสอบว่า Lock นักเตะเกินโควตา 3 คน/ทีม, "
-            "เกินงบ, เกินจำนวนย้ายตัวฟรี (FT/Hits) หรือบังคับใช้ชิปที่ยังไม่เข้าเงื่อนไขหรือไม่"
-        )
-
-    has_solution = any(pulp.value(start_vars[(p["id"], target_gws[0])]) is not None for p in filtered_players)
-    if prob.status != pulp.LpStatusOptimal and not has_solution:
-        raise ValueError(
-            f"Solver หยุดทำงานก่อนพบผลลัพธ์ (สถานะ: {status_name}) กรุณาลด Horizon หรือปรับผ่อนปรนเงื่อนไข"
-        )
-
-    # 8. สรุปแผน (Float-safe extraction)
-    plans = []
-    for idx, gw in enumerate(target_gws):
-        prev_gw = target_gws[idx - 1] if idx > 0 else None
-
-        active_chip = None
-        for c in chip_types:
-            if _is_one(chip_vars[(c, gw)]):
-                active_chip = c
+        has_solution = any(pulp.value(start_vars[(p["id"], target_gws[0])]) is not None for p in filtered_players)
+        if prob.status != pulp.LpStatusOptimal and not has_solution:
+            if iter_idx > 0:
                 break
+            raise ValueError(
+                f"Solver หยุดทำงานก่อนพบผลลัพธ์ (สถานะ: {status_name}) กรุณาลด Horizon หรือปรับผ่อนปรนเงื่อนไข"
+            )
 
-        if active_chip == "FH":
-            prev_team_ids = {
-                p["id"] for p in filtered_players
-                if (p["in_initial_team"] == 1 if prev_gw is None else _is_one(perm_squad_vars[(p["id"], prev_gw)]))
-            }
-            active_team_ids = {p["id"] for p in filtered_players if _is_one(squad_vars[(p["id"], gw)])}
-            tin = [p for p in filtered_players if p["id"] in active_team_ids and p["id"] not in prev_team_ids]
-            tout = [p for p in filtered_players if p["id"] in prev_team_ids and p["id"] not in active_team_ids]
-        else:
-            tin = [p for p in filtered_players if _is_one(tin_vars[(p["id"], gw)])]
-            tout = [
+        # 8. สรุปแผน (Float-safe extraction)
+        plans = []
+        for idx, gw in enumerate(target_gws):
+            prev_gw = target_gws[idx - 1] if idx > 0 else None
+
+            active_chip = None
+            for c in chip_types:
+                if _is_one(chip_vars[(c, gw)]):
+                    active_chip = c
+                    break
+
+            if active_chip == "FH":
+                prev_team_ids = {
+                    p["id"] for p in filtered_players
+                    if (p["in_initial_team"] == 1 if prev_gw is None else _is_one(perm_squad_vars[(p["id"], prev_gw)]))
+                }
+                active_team_ids = {p["id"] for p in filtered_players if _is_one(squad_vars[(p["id"], gw)])}
+                tin = [p for p in filtered_players if p["id"] in active_team_ids and p["id"] not in prev_team_ids]
+                tout = [p for p in filtered_players if p["id"] in prev_team_ids and p["id"] not in active_team_ids]
+            else:
+                tin = [p for p in filtered_players if _is_one(tin_vars[(p["id"], gw)])]
+                tout = [
+                    p for p in filtered_players
+                    if _is_one(tout_reg_vars[(p["id"], gw)])
+                    or (p["id"] in price_modified_ids and _is_one(tout_first_vars[(p["id"], gw)]))
+                ]
+
+            starters = [p for p in filtered_players if _is_one(start_vars[(p["id"], gw)])]
+            starters.sort(key=lambda x: x["pos_id"])
+
+            bench_gkp = [
                 p for p in filtered_players
-                if _is_one(tout_reg_vars[(p["id"], gw)])
-                or (p["id"] in price_modified_ids and _is_one(tout_first_vars[(p["id"], gw)]))
+                if p["pos_id"] == 1 and _is_one(bench_vars[(p["id"], gw, 0)])
             ]
+            bench_outfield = []
+            for slot in (1, 2, 3):
+                bench_outfield.extend([
+                    p for p in filtered_players
+                    if p["pos_id"] != 1 and _is_one(bench_vars[(p["id"], gw, slot)])
+                ])
 
-        starters = [p for p in filtered_players if _is_one(start_vars[(p["id"], gw)])]
-        starters.sort(key=lambda x: x["pos_id"])
+            captain = next((p for p in filtered_players if _is_one(cap_vars[(p["id"], gw)])), starters[0])
+            vice = next(
+                (p for p in filtered_players if _is_one(vice_vars[(p["id"], gw)])),
+                starters[1] if len(starters) > 1 else starters[0],
+            )
 
-        bench = [
-            p for p in filtered_players
-            if _is_one(squad_vars[(p["id"], gw)]) and not _is_one(start_vars[(p["id"], gw)])
-        ]
-        bench_gkp = [p for p in bench if p["pos_id"] == 1]
-        bench_outfield = [p for p in bench if p["pos_id"] != 1]
-        bench_outfield.sort(
-            key=lambda x: (
-                1 if x.get("xmins_by_gw", {}).get(gw, x.get("xmins", 0)) >= 45.0 else 0,
-                x["xp_by_gw"][gw]
-            ),
-            reverse=True
-        )
+            cap_multiplier = 2 if active_chip == "TC" else 1
+            starters_xp = sum(p["xp_by_gw"][gw] for p in starters) + (captain["xp_by_gw"][gw] * cap_multiplier)
+            bench_xp = sum(p["xp_by_gw"][gw] for p in (bench_gkp + bench_outfield)) if active_chip == "BB" else 0.0
+            hits_count = int(round(_val(hits_vars[gw])))
+            hits_deduction = hits_count * 4
+            gw_total_xp = round(starters_xp + bench_xp - hits_deduction, 2)
 
-        captain = next((p for p in filtered_players if _is_one(cap_vars[(p["id"], gw)])), starters[0])
-        vice = next(
-            (p for p in filtered_players if _is_one(vice_vars[(p["id"], gw)])),
-            starters[1] if len(starters) > 1 else starters[0],
-        )
+            if active_chip == "FH":
+                fh_squad_cost = sum(p["buy_price"] for p in (starters + bench_gkp + bench_outfield))
+                plan_bank = round(max(0.0, total_budget_cap - fh_squad_cost), 2)
+            else:
+                plan_bank = round(_val(bank_vars[gw]), 2)
 
-        cap_multiplier = 2 if active_chip == "TC" else 1
-        starters_xp = sum(p["xp_by_gw"][gw] for p in starters) + (captain["xp_by_gw"][gw] * cap_multiplier)
-        bench_xp = sum(p["xp_by_gw"][gw] for p in (bench_gkp + bench_outfield)) if active_chip == "BB" else 0.0
-        hits_count = int(round(_val(hits_vars[gw])))
-        hits_deduction = hits_count * 4
-        gw_total_xp = round(starters_xp + bench_xp - hits_deduction, 2)
+            plans.append({
+                "gw": gw,
+                "chip": active_chip,
+                "bank_remaining": plan_bank,
+                "transfers_in": tin,
+                "transfers_out": tout,
+                "hits": hits_count,
+                "ft_available": int(round(_val(ft_vars[idx]))),
+                "starters": starters,
+                "captain": captain,
+                "vice_captain": vice,
+                "bench": bench_gkp + bench_outfield,
+                "total_xp": gw_total_xp,
+            })
 
-        if active_chip == "FH":
-            fh_squad_cost = sum(p["buy_price"] for p in (starters + bench_gkp + bench_outfield))
-            plan_bank = round(max(0.0, total_budget_cap - fh_squad_cost), 2)
+        # 9. ตรวจสอบความถูกต้องตามกติกา FPL ทุกสัปดาห์ก่อนส่งคืนผลลัพธ์
+        for plan in plans:
+            gw_squad = plan["starters"] + plan["bench"]
+            if len(gw_squad) != TOTAL_SQUAD_SIZE:
+                raise ValueError("Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (จำนวนผู้เล่นไม่ครบ 15 คน) กรุณาปรับผ่อนปรนเงื่อนไข")
+
+            team_counts = {}
+            pos_counts = {}
+            for sp in gw_squad:
+                tid = sp["team_id"]
+                team_counts[tid] = team_counts.get(tid, 0) + 1
+                if team_counts[tid] > MAX_PLAYERS_PER_TEAM:
+                    raise ValueError(
+                        f"Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (ทีม {sp['team']} เกิน {MAX_PLAYERS_PER_TEAM} คน) กรุณาปรับผ่อนปรนเงื่อนไข"
+                    )
+                pos_counts[sp["pos_id"]] = pos_counts.get(sp["pos_id"], 0) + 1
+
+            if any(pos_counts.get(pos_k, 0) != quota for pos_k, quota in pos_quotas.items()):
+                raise ValueError("Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (สัดส่วนตำแหน่งไม่ถูกต้อง) กรุณาปรับผ่อนปรนเงื่อนไข")
+
+            if plan["bank_remaining"] < -0.05:
+                raise ValueError("Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (งบประมาณติดลบ) กรุณาปรับผ่อนปรนเงื่อนไข")
+
+            expected_starters = TOTAL_SQUAD_SIZE if plan["chip"] == "BB" else STARTING_XI_SIZE
+            if len(plan["starters"]) != expected_starters:
+                raise ValueError("Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (จำนวนตัวจริงไม่ถูกต้อง) กรุณาปรับผ่อนปรนเงื่อนไข")
+
+        p0 = plans[0]
+        if p0["chip"] == "FH":
+            gw1_summary = "Free Hit"
+        elif not p0["transfers_in"]:
+            gw1_summary = "Roll FT (ไม่ย้ายตัว)"
         else:
-            plan_bank = round(_val(bank_vars[gw]), 2)
+            outs_txt = ", ".join(p["web_name"] for p in p0["transfers_out"])
+            ins_txt = ", ".join(p["web_name"] for p in p0["transfers_in"])
+            gw1_summary = f"ขาย {outs_txt} → ซื้อ {ins_txt}"
+            if p0["chip"]:
+                gw1_summary += f" [{p0['chip']}]"
 
-        plans.append({
-            "gw": gw,
-            "chip": active_chip,
-            "bank_remaining": plan_bank,
-            "transfers_in": tin,
-            "transfers_out": tout,
-            "hits": hits_count,
-            "ft_available": int(round(_val(ft_vars[gw]))),
-            "starters": starters,
-            "captain": captain,
-            "vice_captain": vice,
-            "bench": bench_gkp + bench_outfield,
-            "total_xp": gw_total_xp,
+        alternatives.append({
+            "rank": iter_idx + 1,
+            "objective_score": round(_val(prob.objective), 2),
+            "total_horizon_xp": round(sum(pl["total_xp"] for pl in plans), 2),
+            "gw1_summary": gw1_summary,
+            "plans": plans,
         })
 
-    # 9. ตรวจสอบความถูกต้องตามกติกา FPL ทุกสัปดาห์ก่อนส่งคืนผลลัพธ์
-    pos_quotas = {1: 2, 2: 5, 3: 5, 4: 3}
-    for plan in plans:
-        gw_squad = plan["starters"] + plan["bench"]
-        if len(gw_squad) != TOTAL_SQUAD_SIZE:
-            raise ValueError("Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (จำนวนผู้เล่นไม่ครบ 15 คน) กรุณาปรับผ่อนปรนเงื่อนไข")
+        # เพิ่ม No-Good Cut สำหรับรอบถัดไป เพื่อบังคับให้ได้แผน GW แรกที่ต่างออกไป
+        if iter_idx + 1 < k_target:
+            gw0 = target_gws[0]
+            if p0["chip"] == "FH":
+                selected_starters = [p["id"] for p in filtered_players if _is_one(start_vars[(p["id"], gw0)])]
+                prob += pulp.lpSum([start_vars[(pid, gw0)] for pid in selected_starters]) <= len(selected_starters) - 1
+            else:
+                cut_terms = []
+                for p in filtered_players:
+                    pid = p["id"]
+                    tin_v = tin_vars[(pid, gw0)]
+                    cut_terms.append((1 - tin_v) if _is_one(tin_v) else tin_v)
+                    tout_e = _tout_expr(pid, gw0)
+                    is_out = _is_one(tout_reg_vars[(pid, gw0)]) or (
+                        pid in price_modified_ids and _is_one(tout_first_vars[(pid, gw0)])
+                    )
+                    cut_terms.append((1 - tout_e) if is_out else tout_e)
+                prob += pulp.lpSum(cut_terms) >= 1
 
-        team_counts = {}
-        pos_counts = {}
-        for sp in gw_squad:
-            tid = sp["team_id"]
-            team_counts[tid] = team_counts.get(tid, 0) + 1
-            if team_counts[tid] > MAX_PLAYERS_PER_TEAM:
-                raise ValueError(
-                    f"Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (ทีม {sp['team']} เกิน {MAX_PLAYERS_PER_TEAM} คน) กรุณาปรับผ่อนปรนเงื่อนไข"
-                )
-            pos_counts[sp["pos_id"]] = pos_counts.get(sp["pos_id"], 0) + 1
-
-        if any(pos_counts.get(pos_k, 0) != quota for pos_k, quota in pos_quotas.items()):
-            raise ValueError("Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (สัดส่วนตำแหน่งไม่ถูกต้อง) กรุณาปรับผ่อนปรนเงื่อนไข")
-
-        if plan["bank_remaining"] < -0.05:
-            raise ValueError("Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (งบประมาณติดลบ) กรุณาปรับผ่อนปรนเงื่อนไข")
-
-        expected_starters = TOTAL_SQUAD_SIZE if plan["chip"] == "BB" else STARTING_XI_SIZE
-        if len(plan["starters"]) != expected_starters:
-            raise ValueError("Solver ไม่พบแผนที่ถูกต้องตามกติกา FPL (จำนวนตัวจริงไม่ถูกต้อง) กรุณาปรับผ่อนปรนเงื่อนไข")
-
-    return plans
+    return alternatives
