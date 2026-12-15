@@ -565,6 +565,13 @@ def fetch_fpl_global_market(
     element_costs = {
         el["id"]: el["now_cost"] / 10.0 for el in bootstrap["elements"]
     }
+    element_now_costs_raw = {
+        el["id"]: int(el["now_cost"]) for el in bootstrap["elements"]
+    }
+    element_start_costs_raw = {
+        el["id"]: int(el["now_cost"]) - int(el.get("cost_change_start") or 0)
+        for el in bootstrap["elements"]
+    }
 
     fixture_details = get_fixture_details(target_gws, teams_dict)
 
@@ -681,12 +688,67 @@ def fetch_fpl_global_market(
         "teams_info": teams_info,
         "fixture_details": fixture_details,
         "element_costs": element_costs,
+        "element_now_costs_raw": element_now_costs_raw,
+        "element_start_costs_raw": element_start_costs_raw,
         "target_gws": target_gws,
         "deadline_info": deadline_info,
         "dgw_bgw_info": dgw_bgw_info,
         "pick_gw": pick_gw,
         "next_gw": next_gw,
     }
+
+
+def calculate_squad_selling_prices(
+    current_pick_ids: list[int],
+    element_now_costs_raw: dict[int, int],
+    element_start_costs_raw: dict[int, int],
+    transfers: list[dict],
+    history_res: dict,
+    pick_gw: int | None = None,
+) -> dict[int, float]:
+    """
+    คำนวณราคาขายจริง (Selling Price) ของนักเตะในทีมปัจจุบันจากการแกะรอยประวัติการย้ายตัว (/transfers/)
+    ตามกติกา FPL: หักกำไร 50% (ปัดลงทีละ 0.1m) และคงราคาเดิมหากขาดทุน พร้อมข้ามสัปดาห์ที่ใช้ Free Hit
+    """
+    chips = history_res.get("chips", []) if isinstance(history_res, dict) else []
+    fh_gws = {c.get("event") for c in chips if c.get("name") == "freehit"}
+    current_hist = history_res.get("current", []) if isinstance(history_res, dict) else []
+    first_gw = current_hist[0].get("event", 1) if current_hist else 1
+
+    ordered_transfers = sorted(
+        reversed(transfers or []),
+        key=lambda t: (int(t.get("event") or 0), t.get("time") or ""),
+    )
+
+    purchase_costs: dict[int, int] = {}
+    for t in ordered_transfers:
+        if t.get("event") in fh_gws:
+            continue
+        el_out = t.get("element_out")
+        el_in = t.get("element_in")
+        el_in_cost = t.get("element_in_cost")
+        if el_out in purchase_costs:
+            del purchase_costs[el_out]
+        if el_in is not None and el_in_cost is not None:
+            purchase_costs[el_in] = int(el_in_cost)
+
+    selling_prices: dict[int, float] = {}
+    for pid in current_pick_ids:
+        now_c = element_now_costs_raw.get(pid)
+        if now_c is None:
+            continue
+        if pid in purchase_costs:
+            buy_c = purchase_costs[pid]
+        elif first_gw == 1 and (pick_gw is None or pick_gw not in fh_gws):
+            buy_c = element_start_costs_raw.get(pid, now_c)
+        else:
+            buy_c = now_c
+
+        diff = now_c - buy_c
+        sell_c = (buy_c + (diff // 2)) if diff > 0 else now_c
+        selling_prices[pid] = round(sell_c / 10.0, 1)
+
+    return selling_prices
 
 
 def fetch_fpl_user_squad(team_id: int, global_market: dict) -> tuple:
@@ -709,20 +771,43 @@ def fetch_fpl_user_squad(team_id: int, global_market: dict) -> tuple:
     current_picks = picks_res["picks"]
     my_player_ids = [p["element"] for p in current_picks]
 
-    selling_prices = {
-        p["element"]: (
-            (p.get("selling_price") / 10.0)
-            if p.get("selling_price") is not None
-            else element_costs.get(p["element"], 0.0)
-        )
-        for p in current_picks
-    }
-
     history_res = {}
     try:
         history_res = fpl_get(f"{BASE_URL}/entry/{team_id}/history/").json()
     except Exception:
         pass
+
+    transfers_res = []
+    try:
+        raw_transfers = fpl_get(f"{BASE_URL}/entry/{team_id}/transfers/").json()
+        if isinstance(raw_transfers, list):
+            transfers_res = raw_transfers
+    except Exception:
+        pass
+
+    now_costs_raw = global_market.get("element_now_costs_raw") or {
+        pid: int(round(cost * 10)) for pid, cost in element_costs.items()
+    }
+    start_costs_raw = global_market.get("element_start_costs_raw") or now_costs_raw
+    reconstructed_selling_prices = calculate_squad_selling_prices(
+        current_pick_ids=my_player_ids,
+        element_now_costs_raw=now_costs_raw,
+        element_start_costs_raw=start_costs_raw,
+        transfers=transfers_res,
+        history_res=history_res,
+        pick_gw=pick_gw,
+    )
+
+    selling_prices = {
+        p["element"]: (
+            (p.get("selling_price") / 10.0)
+            if p.get("selling_price") is not None
+            else reconstructed_selling_prices.get(
+                p["element"], element_costs.get(p["element"], 0.0)
+            )
+        )
+        for p in current_picks
+    }
 
     chips_available = fetch_user_chips_status(team_id, next_gw, history_res=history_res)
     initial_ft = calculate_accumulated_ft(history_res)

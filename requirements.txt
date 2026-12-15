@@ -2,3 +2,4 @@ streamlit>=1.35.0
 pandas>=2.0.0
 requests>=2.31.0
 pulp>=2.8.0,<4.0.0
+highspy>=1.11.0

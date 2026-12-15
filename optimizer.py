@@ -8,8 +8,23 @@ from config import (
     TOTAL_SQUAD_SIZE,
     STARTING_XI_SIZE,
     FT_ROLL_VALUE,
+    ITB_VALUE,
     CAPTAIN_DEF_CONFLICT_PENALTY,
 )
+
+
+def _build_mip_solver(gap_rel: float = 0.01, time_limit: int = 20):
+    """สร้าง MIP Solver โดยเลือกใช้ HiGHS เป็นหลักเพื่อความเร็ว และสลับเป็น CBC หากไม่มี highspy"""
+    highs_solver = pulp.HiGHS(
+        msg=False,
+        gapRel=gap_rel,
+        timeLimit=time_limit,
+        parallel="on",
+        presolve="on",
+    )
+    if highs_solver.available():
+        return highs_solver
+    return pulp.PULP_CBC_CMD(msg=False, gapRel=gap_rel, timeLimit=time_limit)
 
 
 def _val(var) -> float:
@@ -157,6 +172,13 @@ def solve_multi_period_fpl(
 
     prob = pulp.LpProblem("FPL_Multi_Week_Planner", pulp.LpMaximize)
 
+    price_modified_ids = {
+        p["id"]
+        for p in filtered_players
+        if p.get("in_initial_team") == 1
+        and abs(p.get("sell_price", p["buy_price"]) - p["buy_price"]) > 1e-6
+    }
+
     # 1. นิยามตัวแปร
     squad_vars = {}
     perm_squad_vars = {}
@@ -164,7 +186,8 @@ def solve_multi_period_fpl(
     cap_vars = {}
     vice_vars = {}
     tin_vars = {}
-    tout_vars = {}
+    tout_reg_vars = {}
+    tout_first_vars = {}
 
     for gw in target_gws:
         for p in filtered_players:
@@ -175,7 +198,14 @@ def solve_multi_period_fpl(
             cap_vars[(pid, gw)] = pulp.LpVariable(f"cap_{pid}_{gw}", cat="Binary")
             vice_vars[(pid, gw)] = pulp.LpVariable(f"vice_{pid}_{gw}", cat="Binary")
             tin_vars[(pid, gw)] = pulp.LpVariable(f"tin_{pid}_{gw}", cat="Binary")
-            tout_vars[(pid, gw)] = pulp.LpVariable(f"tout_{pid}_{gw}", cat="Binary")
+            tout_reg_vars[(pid, gw)] = pulp.LpVariable(f"tout_reg_{pid}_{gw}", cat="Binary")
+            if pid in price_modified_ids:
+                tout_first_vars[(pid, gw)] = pulp.LpVariable(f"tout_first_{pid}_{gw}", cat="Binary")
+
+    def _tout_expr(pid, gw):
+        if pid in price_modified_ids:
+            return tout_reg_vars[(pid, gw)] + tout_first_vars[(pid, gw)]
+        return tout_reg_vars[(pid, gw)]
 
     # ตัวแปร Slack สำหรับทีมที่ชอบ เพื่อไม่ให้เกิด Infeasible เมื่อ FT/งบไม่พอใน GW แรก
     liked_slack = {}
@@ -298,6 +328,7 @@ def solve_multi_period_fpl(
         gw_net_points = (
             gw_points
             + (0.001 * ft_vars[gw])
+            + (ITB_VALUE * bank_vars[gw])
             - (effective_hit_penalty * hits_vars[gw])
             - chip_penalties
             - liked_penalty
@@ -399,20 +430,29 @@ def solve_multi_period_fpl(
         # เชื่อมโยง Free Hit
         for p in filtered_players:
             pid = p["id"]
+            tout_expr = _tout_expr(pid, gw)
             prob += squad_vars[(pid, gw)] - perm_squad_vars[(pid, gw)] <= is_fh
             prob += perm_squad_vars[(pid, gw)] - squad_vars[(pid, gw)] <= is_fh
 
             prob += tin_vars[(pid, gw)] <= 1 - is_fh
-            prob += tout_vars[(pid, gw)] <= 1 - is_fh
+            prob += tout_expr <= 1 - is_fh
 
             prev_perm = p["in_initial_team"] if prev_gw is None else perm_squad_vars[(pid, prev_gw)]
-            prob += perm_squad_vars[(pid, gw)] - prev_perm == tin_vars[(pid, gw)] - tout_vars[(pid, gw)]
-            prob += tout_vars[(pid, gw)] <= prev_perm
+            prob += perm_squad_vars[(pid, gw)] - prev_perm == tin_vars[(pid, gw)] - tout_expr
+            prob += tout_expr <= prev_perm
             prob += tin_vars[(pid, gw)] <= 1 - prev_perm
-            prob += tin_vars[(pid, gw)] + tout_vars[(pid, gw)] <= 1
+            prob += tin_vars[(pid, gw)] + tout_expr <= 1
 
-        # Dynamic Bank Balance
-        sales_revenue = pulp.lpSum([tout_vars[(p["id"], gw)] * p["sell_price"] for p in filtered_players])
+        # Dynamic Bank Balance (Multiple-Sell Fix: ขายครั้งแรกได้ sell_price ครั้งถัดไปได้ buy_price)
+        sales_revenue = pulp.lpSum([
+            (
+                tout_first_vars[(p["id"], gw)] * p["sell_price"]
+                + tout_reg_vars[(p["id"], gw)] * p["buy_price"]
+            )
+            if p["id"] in price_modified_ids
+            else tout_reg_vars[(p["id"], gw)] * p["buy_price"]
+            for p in filtered_players
+        ])
         purchase_cost = pulp.lpSum([tin_vars[(p["id"], gw)] * p["buy_price"] for p in filtered_players])
 
         if prev_gw is None:
@@ -466,8 +506,28 @@ def solve_multi_period_fpl(
             prob += ft_vars[gw] <= rem_ft_vars[prev_gw] + 1 + (10 * prev_preserve)
             prob += ft_vars[gw] <= ft_vars[prev_gw] + (10 * (1 - prev_preserve))
 
-    solver_cmd = pulp.PULP_CBC_CMD(msg=False, gapRel=0.01, timeLimit=20)
-    prob.solve(solver_cmd)
+    # Multiple-Sell Constraints: จำกัด tout_first ใช้ได้ครั้งเดียว และต้องเกิดก่อน tout_reg
+    for pid in price_modified_ids:
+        prob += pulp.lpSum([tout_first_vars[(pid, g)] for g in target_gws]) <= 1
+        for idx, gw in enumerate(target_gws):
+            prob += tout_first_vars[(pid, gw)] + tout_reg_vars[(pid, gw)] <= 1
+            prob += len(target_gws) * pulp.lpSum([tout_first_vars[(pid, g)] for g in target_gws[: idx + 1]]) >= pulp.lpSum([tout_reg_vars[(pid, g)] for g in target_gws[idx:]])
+
+    solver_cmd = _build_mip_solver(gap_rel=0.01, time_limit=20)
+    try:
+        prob.solve(solver_cmd)
+    except IndexError:
+        highs_model = getattr(prob, "solverModel", None)
+        model_status = highs_model.getModelStatus() if highs_model is not None else None
+        status_str = str(model_status) if model_status is not None else "Infeasible"
+        if "Infeasible" in status_str or "Unbounded" in status_str:
+            raise ValueError(
+                "ไม่สามารถจัดทีมตามเงื่อนไขได้ (Infeasible) — กรุณาตรวจสอบว่า Lock นักเตะเกินโควตา 3 คน/ทีม, "
+                "เกินงบ, เกินจำนวนย้ายตัวฟรี (FT/Hits) หรือบังคับใช้ชิปที่ยังไม่เข้าเงื่อนไขหรือไม่"
+            )
+        raise ValueError(
+            f"Solver หยุดทำงานก่อนพบผลลัพธ์ (สถานะ: {status_str}) กรุณาลด Horizon หรือปรับผ่อนปรนเงื่อนไข"
+        )
 
     status_name = pulp.LpStatus.get(prob.status, "Unknown")
     if prob.status == pulp.LpStatusInfeasible or status_name in ("Infeasible", "Unbounded", "Undefined"):
@@ -503,7 +563,11 @@ def solve_multi_period_fpl(
             tout = [p for p in filtered_players if p["id"] in prev_team_ids and p["id"] not in active_team_ids]
         else:
             tin = [p for p in filtered_players if _is_one(tin_vars[(p["id"], gw)])]
-            tout = [p for p in filtered_players if _is_one(tout_vars[(p["id"], gw)])]
+            tout = [
+                p for p in filtered_players
+                if _is_one(tout_reg_vars[(p["id"], gw)])
+                or (p["id"] in price_modified_ids and _is_one(tout_first_vars[(p["id"], gw)]))
+            ]
 
         starters = [p for p in filtered_players if _is_one(start_vars[(p["id"], gw)])]
         starters.sort(key=lambda x: x["pos_id"])

@@ -2,16 +2,19 @@ import math
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pulp
+
 import fpl_api
 from fpl_api import (
     calculate_accumulated_ft,
     calculate_match_factors,
     calculate_player_custom_xp,
+    calculate_squad_selling_prices,
     calculate_xmins,
     fetch_minileague_eo,
     fetch_user_chips_status,
 )
-from optimizer import solve_multi_period_fpl
+from optimizer import _build_mip_solver, solve_multi_period_fpl
 
 
 def _make_player(
@@ -542,6 +545,85 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
         self.assertEqual(res["eo_dict"][20]["eo_pct"], 100.0)
         self.assertEqual(res["eo_dict"][10]["eo_pct"], 200.0)
         self.assertEqual(res["eo_dict"][10]["captain_pct"], 100.0)
+
+    def test_calculate_squad_selling_prices_from_transfers_and_fh(self):
+        # ทดสอบการคำนวณ selling_price จากประวัติย้ายตัวจริง + ข้าม Free Hit
+        # pid 1: ถือตั้งแต่ GW1 (start=50, now=54 -> กำไร 4 -> sell = 52 = 5.2)
+        # pid 2: ถือตั้งแต่ GW1 (start=70, now=73 -> กำไร 3 -> sell = 71 = 7.1, ปัดลง)
+        # pid 3: ถือตั้งแต่ GW1 (start=65, now=63 -> ขาดทุน -> sell = 63 = 6.3)
+        # pid 4: ซื้อตอน GW3 ที่ 80, ช่วง GW5 กด Free Hit ขาย 4->ซื้อมั่ว, ปัจจุบัน now=84 -> ยังต้องใช้ทุน 80 -> sell = 82 = 8.2
+        # pid 5: ถือ GW1 (60), ขาย GW4, ซื้อกลับ GW7 ที่ 64, ปัจจุบัน now=66 -> ทุนใหม่ 64 -> sell = 65 = 6.5
+        now_costs = {1: 54, 2: 73, 3: 63, 4: 84, 5: 66}
+        start_costs = {1: 50, 2: 70, 3: 65, 4: 78, 5: 60}
+        # ลำดับจาก FPL API (/transfers/) จะเรียงใหม่สุด -> เก่าสุด
+        transfers = [
+            {"event": 7, "element_in": 5, "element_in_cost": 64, "element_out": 99, "time": "2026-10-01T10:00:00Z"},
+            {"event": 5, "element_in": 99, "element_in_cost": 70, "element_out": 4, "time": "2026-09-20T10:00:00Z"},
+            {"event": 4, "element_in": 99, "element_in_cost": 60, "element_out": 5, "time": "2026-09-13T10:00:00Z"},
+            {"event": 3, "element_in": 4, "element_in_cost": 80, "element_out": 98, "time": "2026-09-01T10:00:00Z"},
+        ]
+        history = {
+            "current": [{"event": 1}, {"event": 2}, {"event": 3}, {"event": 4}, {"event": 5}, {"event": 6}, {"event": 7}],
+            "chips": [{"event": 5, "name": "freehit"}],
+        }
+
+        result = calculate_squad_selling_prices(
+            current_pick_ids=[1, 2, 3, 4, 5],
+            element_now_costs_raw=now_costs,
+            element_start_costs_raw=start_costs,
+            transfers=transfers,
+            history_res=history,
+            pick_gw=7,
+        )
+        self.assertEqual(result[1], 5.2)
+        self.assertEqual(result[2], 7.1)
+        self.assertEqual(result[3], 6.3)
+        self.assertEqual(result[4], 8.2)
+        self.assertEqual(result[5], 6.5)
+
+    def test_multiple_sell_fix_uses_buy_price_on_second_sale(self):
+        players, my_ids = _build_base_universe(gws=(10, 11, 12))
+        for p in players:
+            if p["id"] == 8:
+                # ถือตั้งแต่ต้น: ราคาตลาด 6.5 แต่ราคาขายติดกำไรได้แค่ 6.0
+                p["buy_price"] = 6.5
+                p["sell_price"] = 6.0
+                p["xp_by_gw"] = {10: 0.0, 11: 25.0, 12: 0.0}
+            elif p["id"] == 18:
+                # ตัวตลาดราคา 6.0 ที่จะสลับเข้า-ออกกับ id=8
+                p["buy_price"] = 6.0
+                p["sell_price"] = 6.0
+                p["xp_by_gw"] = {10: 25.0, 11: 0.0, 12: 25.0}
+            elif p["in_initial_team"] == 0:
+                p["xp_by_gw"] = {10: 0.0, 11: 0.0, 12: 0.0}
+
+        plans = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=0.5,
+            initial_ft=1,
+            target_gws=[10, 11, 12],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+        )
+        self.assertEqual({p["id"] for p in plans[0]["transfers_out"]}, {8})
+        self.assertEqual({p["id"] for p in plans[0]["transfers_in"]}, {18})
+        self.assertAlmostEqual(plans[0]["bank_remaining"], 0.5, places=2)
+
+        self.assertEqual({p["id"] for p in plans[1]["transfers_out"]}, {18})
+        self.assertEqual({p["id"] for p in plans[1]["transfers_in"]}, {8})
+        self.assertAlmostEqual(plans[1]["bank_remaining"], 0.0, places=2)
+
+        # ขาย id=8 รอบที่สองใน GW12 ต้องได้ราคาตลาดเต็ม (6.5) ไม่ใช่ sell_price เดิม (6.0)
+        self.assertEqual({p["id"] for p in plans[2]["transfers_out"]}, {8})
+        self.assertEqual({p["id"] for p in plans[2]["transfers_in"]}, {18})
+        self.assertAlmostEqual(plans[2]["bank_remaining"], 0.5, places=2)
+
+    def test_highs_solver_is_selected(self):
+        solver = _build_mip_solver()
+        self.assertIsInstance(solver, pulp.HiGHS)
+        self.assertTrue(solver.available())
 
 
 if __name__ == "__main__":
