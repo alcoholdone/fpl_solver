@@ -7,6 +7,8 @@ import pulp
 
 import fpl_api
 from fpl_api import (
+    apply_external_csv_projections,
+    apply_manual_player_overrides,
     calculate_accumulated_ft,
     calculate_match_factors,
     calculate_player_custom_xp,
@@ -18,6 +20,7 @@ from fpl_api import (
 from optimizer import (
     _build_mip_solver,
     apply_xp_noise,
+    compare_transfer_strategies,
     run_sensitivity_analysis,
     solve_multi_period_fpl,
     solve_multi_period_fpl_alternatives,
@@ -823,6 +826,111 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
         fh_ids = {p["id"] for p in plans[0]["starters"] + plans[0]["bench"]}
         self.assertIn(8, fh_ids)
         self.assertAlmostEqual(plans[0]["bank_remaining"], 0.0, places=2)
+
+    def test_chase_and_shield_modes_respect_minileague_eo(self):
+        players, my_ids = _build_base_universe(gws=(10,))
+        # ให้กองหน้าในทีม 2 คน (id=13, id=14) มี xP เท่ากันที่ 7.0
+        # id=13 EO สูงมาก (160% -> Template/Shield), id=14 EO ต่ำมาก (5% -> Differential/Chase)
+        for p in players:
+            if p["in_initial_team"] == 0:
+                p["xp_by_gw"] = {10: 0.0}
+            elif p["id"] in (13, 14):
+                p["xp_by_gw"] = {10: 7.0}
+            else:
+                p["xp_by_gw"] = {10: 3.0}
+
+        eo_dict = {
+            13: {"eo_pct": 160.0, "ownership_pct": 90.0, "captain_pct": 70.0},
+            14: {"eo_pct": 5.0, "ownership_pct": 5.0, "captain_pct": 0.0},
+        }
+        chase_plans = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=0.0,
+            initial_ft=1,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+            eo_dict=eo_dict,
+            strategy_mode="chase",
+        )
+        shield_plans = solve_multi_period_fpl(
+            players,
+            my_ids,
+            bank=0.0,
+            initial_ft=1,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+            eo_dict=eo_dict,
+            strategy_mode="shield",
+        )
+        # โหมด Chase ต้องเลือก id=14 (Differential) เป็นกัปตัน, Shield ต้องเลือก id=13 (Template)
+        self.assertEqual(chase_plans[0]["captain"]["id"], 14)
+        self.assertEqual(shield_plans[0]["captain"]["id"], 13)
+
+    def test_compare_transfer_strategies_computes_breakeven_and_wc(self):
+        players, my_ids = _build_base_universe(gws=(10, 11, 12))
+        # ทำให้ตลาดมีตัวเทพ 4 คน (ทีม 10..13 ตำแหน่ง MID) แต้มสูงมาก (12.0) เพื่อกระตุ้นให้ Hits / WC คุ้มกว่า 0 Hits
+        for p in players:
+            if p["id"] in (18, 22, 26, 30):
+                p["xp_by_gw"] = {10: 12.0, 11: 12.0, 12: 12.0}
+            elif p["in_initial_team"] == 1 and p["pos_id"] == 3:
+                p["xp_by_gw"] = {10: 1.0, 11: 1.0, 12: 1.0}
+
+        results = compare_transfer_strategies(
+            players=players,
+            my_player_ids=my_ids,
+            bank=4.0,
+            initial_ft=1,
+            target_gws=[10, 11, 12],
+            chips_available={"TC": False, "BB": False, "WC": True, "FH": False},
+            no_transfer_last_gws=0,
+        )
+        keys = {r["key"] for r in results}
+        self.assertEqual(keys, {"safe_0hit", "hit_1", "hit_2", "wc_now"})
+        for r in results:
+            self.assertEqual(len(r["gw_xps"]), 3)
+            self.assertEqual(len(r["cumulative_xp"]), 3)
+        wc_res = next(r for r in results if r["key"] == "wc_now")
+        self.assertGreater(wc_res["net_gain_vs_safe"], 0.0)
+        self.assertEqual(wc_res["break_even_gw"], 10)
+
+    def test_apply_external_csv_projections_blends_by_id_and_name(self):
+        players = [
+            _make_player(1, 3, 1, 7.0, xp=4.0, xmins=80.0, gws=(10, 11)),
+            _make_player(2, 4, 2, 8.0, xp=5.0, xmins=70.0, gws=(10, 11)),
+        ]
+        csv_rows = [
+            {"ID": 1, "Name": "Other", "10_Pts": 8.0, "10_xMins": 90, "11_Pts": 6.0},
+            {"Name": "P2", "GW10_xP": 10.0, "GW10_xMins": 90},
+        ]
+        blended, stats = apply_external_csv_projections(
+            players, csv_rows, target_gws=[10, 11], blend_weight=0.5
+        )
+        # ข้อมูลต้นฉบับต้องไม่ถูกแก้ไข
+        self.assertEqual(players[0]["xp_by_gw"][10], 4.0)
+        self.assertEqual(stats["matched_players"], 2)
+        self.assertEqual(stats["matched_gws"], [10, 11])
+        self.assertAlmostEqual(blended[0]["xp_by_gw"][10], 6.0, places=2)
+        self.assertAlmostEqual(blended[0]["xp_by_gw"][11], 5.0, places=2)
+        self.assertAlmostEqual(blended[0]["xmins"], 85.0, places=1)
+        self.assertAlmostEqual(blended[1]["xp_by_gw"][10], 7.5, places=2)
+        self.assertAlmostEqual(blended[1]["xmins"], 80.0, places=1)
+
+    def test_apply_manual_player_overrides_updates_gw1_without_mutating(self):
+        players = [_make_player(1, 3, 1, 7.0, xp=4.0, xmins=80.0, gws=(10, 11))]
+        updated = apply_manual_player_overrides(
+            players, {1: {"gw1_xp": 9.5, "gw1_xmins": 60.0}}, target_gws=[10, 11]
+        )
+        self.assertEqual(players[0]["xp_by_gw"][10], 4.0)
+        self.assertEqual(players[0]["xmins"], 80.0)
+        self.assertEqual(updated[0]["xp_by_gw"][10], 9.5)
+        self.assertEqual(updated[0]["xp_by_gw"][11], 4.0)
+        self.assertEqual(updated[0]["xmins"], 60.0)
+        self.assertEqual(updated[0]["xmins_by_gw"][10], 60.0)
 
 
 if __name__ == "__main__":

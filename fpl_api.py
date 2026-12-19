@@ -869,3 +869,131 @@ def fetch_minileague_eo(league_id: int, pick_gw: int, max_managers: int = 25):
     except Exception as e:
         print(f"[Mini-League Error] ไม่สามารถดึงข้อมูลลีก {league_id} ได้: {e}")
         return None
+
+
+def _parse_optional_float(val) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+        if math.isnan(num) or math.isinf(num):
+            return None
+        return num
+    except (ValueError, TypeError):
+        return None
+
+
+def apply_external_csv_projections(
+    players: list,
+    csv_rows: list[dict],
+    target_gws: list,
+    blend_weight: float = 0.7,
+) -> tuple[list, dict]:
+    """
+    ผสานค่า xP / xMins จากไฟล์ CSV ภายนอก (เช่น Solio / FPL Review) เข้ากับค่าในระบบ
+    โดยจับคู่ด้วย ID ก่อนแล้ว fallback ด้วยชื่อ web_name (ไม่แก้ไขข้อมูลต้นฉบับ)
+    """
+    w = max(0.0, min(1.0, float(blend_weight)))
+    by_id: dict[int, dict] = {}
+    by_name: dict[str, dict] = {}
+
+    for row in csv_rows or []:
+        if not isinstance(row, dict):
+            continue
+        for id_key in ("ID", "id", "fpl_id", "element"):
+            raw_id = row.get(id_key)
+            if raw_id is not None and raw_id != "":
+                try:
+                    by_id[int(float(raw_id))] = row
+                    break
+                except (ValueError, TypeError):
+                    continue
+        for name_key in ("Name", "name", "web_name", "Player"):
+            raw_name = row.get(name_key)
+            if isinstance(raw_name, str) and raw_name.strip():
+                by_name.setdefault(raw_name.strip().lower(), row)
+                break
+
+    updated_players = []
+    matched_count = 0
+    matched_gws = set()
+
+    for p in players:
+        p_copy = p.copy()
+        xp_map = dict(p.get("xp_by_gw", {}))
+        xmins_map = dict(p.get("xmins_by_gw", {}))
+
+        row = by_id.get(p["id"])
+        if row is None:
+            row = by_name.get((p.get("web_name") or "").strip().lower())
+
+        if row is not None:
+            player_updated = False
+            for gw in target_gws:
+                ext_xp = None
+                for xp_key in (f"{gw}_Pts", f"GW{gw}_xP", f"gw{gw}_xp", f"{gw}_xP", f"{gw}"):
+                    if xp_key in row:
+                        ext_xp = _parse_optional_float(row.get(xp_key))
+                        if ext_xp is not None:
+                            break
+                if ext_xp is not None and ext_xp >= 0.0:
+                    orig_xp = float(xp_map.get(gw, 0.0))
+                    xp_map[gw] = round((1.0 - w) * orig_xp + w * ext_xp, 2)
+                    matched_gws.add(gw)
+                    player_updated = True
+
+                ext_xmins = None
+                for xm_key in (f"{gw}_xMins", f"GW{gw}_xMins", f"{gw}_xmins"):
+                    if xm_key in row:
+                        ext_xmins = _parse_optional_float(row.get(xm_key))
+                        if ext_xmins is not None:
+                            break
+                if ext_xmins is not None and ext_xmins >= 0.0:
+                    orig_xm = float(xmins_map.get(gw, p.get("xmins", 0.0)))
+                    blended_xm = (1.0 - w) * orig_xm + w * ext_xmins
+                    xmins_map[gw] = round(max(0.0, min(90.0, blended_xm)), 1)
+                    player_updated = True
+
+            if player_updated:
+                matched_count += 1
+                if target_gws and target_gws[0] in xmins_map:
+                    p_copy["xmins"] = xmins_map[target_gws[0]]
+
+        p_copy["xp_by_gw"] = xp_map
+        p_copy["xmins_by_gw"] = xmins_map
+        updated_players.append(p_copy)
+
+    return updated_players, {
+        "matched_players": matched_count,
+        "matched_gws": sorted(matched_gws),
+    }
+
+
+def apply_manual_player_overrides(
+    players: list,
+    overrides: dict[int, dict],
+    target_gws: list,
+) -> list:
+    """ปรับค่า xP / xMins ของ GW แรกรายนักเตะตามที่ผู้ใช้กำหนดเอง (ไม่แก้ไขข้อมูลต้นฉบับ)"""
+    if not overrides or not target_gws:
+        return [p.copy() for p in players]
+
+    gw0 = target_gws[0]
+    updated_players = []
+    for p in players:
+        p_copy = p.copy()
+        ov = overrides.get(p["id"])
+        if ov:
+            xp_map = dict(p.get("xp_by_gw", {}))
+            xmins_map = dict(p.get("xmins_by_gw", {}))
+            if ov.get("gw1_xp") is not None:
+                xp_map[gw0] = round(max(0.0, float(ov["gw1_xp"])), 2)
+            if ov.get("gw1_xmins") is not None:
+                val_xm = round(max(0.0, min(90.0, float(ov["gw1_xmins"]))), 1)
+                xmins_map[gw0] = val_xm
+                p_copy["xmins"] = val_xm
+            p_copy["xp_by_gw"] = xp_map
+            p_copy["xmins_by_gw"] = xmins_map
+        updated_players.append(p_copy)
+
+    return updated_players

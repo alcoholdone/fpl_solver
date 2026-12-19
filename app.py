@@ -8,9 +8,9 @@ import optimizer
 import ui_components
 
 # ป้องกันปัญหา Stale Cache ใน sys.modules ของ Streamlit Cloud เมื่อมีการ Deploy โค้ดใหม่
-if not hasattr(fpl_api, "fetch_fpl_global_market"):
+if not hasattr(fpl_api, "apply_external_csv_projections"):
     importlib.reload(fpl_api)
-if not hasattr(optimizer, "run_sensitivity_analysis"):
+if not hasattr(optimizer, "compare_transfer_strategies"):
     importlib.reload(optimizer)
 if not hasattr(ui_components, "render_gw_meta_bar"):
     importlib.reload(ui_components)
@@ -20,9 +20,15 @@ from fpl_api import (
     fetch_fpl_global_market,
     fetch_fpl_user_squad,
     fetch_minileague_eo,
+    apply_external_csv_projections,
+    apply_manual_player_overrides,
     FPLGameUpdatingError,
 )
-from optimizer import solve_multi_period_fpl_alternatives, run_sensitivity_analysis
+from optimizer import (
+    solve_multi_period_fpl_alternatives,
+    run_sensitivity_analysis,
+    compare_transfer_strategies,
+)
 from ui_components import (
     inject_custom_css,
     render_sidebar_brand,
@@ -224,6 +230,135 @@ try:
         )
         max_hits_allowed = hit_policies[selected_hit_label]
 
+        strategy_options = {
+            "Balanced (เน้น xP สูงสุด)": "balanced",
+            "Chase (ไล่แซง · เน้น Differential)": "chase",
+            "Shield (รักษาอันดับ · กัน EO สูง)": "shield",
+        }
+        selected_strategy_label = st.selectbox(
+            "สไตล์การจัดทีม (Mini-League EO)",
+            options=list(strategy_options.keys()),
+            index=0,
+            help="เชื่อมค่า EO จริงจากมินิลีกเพื่อเลือกตัวฉีกอันดับ (Chase) หรือป้องกันอันดับ (Shield)",
+        )
+        strategy_mode = strategy_options[selected_strategy_label]
+        active_eo_dict = None
+        eo_league_id = 0
+        if strategy_mode != "balanced":
+            if len(url_league_ids) > 1:
+                eo_league_map = {f"ลีกจาก URL (ID: {lid})": lid for lid in url_league_ids}
+                eo_league_map["กรอก League ID เอง"] = 0
+                sel_eo_label = st.selectbox(
+                    "มินิลีกอ้างอิง EO",
+                    options=list(eo_league_map.keys()),
+                    index=0,
+                )
+                eo_league_id = eo_league_map[sel_eo_label]
+                if eo_league_id == 0:
+                    eo_league_id = st.number_input("League ID อ้างอิง EO", value=0, step=1)
+            else:
+                default_eo_lid = url_league_ids[0] if url_league_ids else 0
+                eo_league_id = st.number_input(
+                    "League ID อ้างอิง EO",
+                    value=int(default_eo_lid),
+                    step=1,
+                )
+            if eo_league_id > 0:
+                strategy_league_data = load_league_data(int(eo_league_id), max(1, target_gws[0] - 1))
+                if strategy_league_data and strategy_league_data.get("eo_dict"):
+                    active_eo_dict = strategy_league_data["eo_dict"]
+                    st.caption(
+                        f"เชื่อม EO จาก: **{strategy_league_data['league_name']}** ({strategy_league_data['total_analyzed']} ทีม)"
+                    )
+                else:
+                    st.caption("ไม่สามารถดึงข้อมูล EO ของลีกนี้ได้ ใช้โหมด Balanced ชั่วคราว")
+            else:
+                st.caption("กรอก League ID เพื่อเปิดใช้โหมด Chase/Shield")
+
+    # ปรับ xP / อัปโหลด CSV (อินฟลู / บ่อน)
+    csv_matched_count = 0
+    csv_file_sig = None
+    manual_overrides = st.session_state.setdefault("manual_xp_overrides", {})
+    with model_box:
+        with st.expander("ปรับ xP / อัปโหลด CSV (อินฟลู / บ่อน)", expanded=False):
+            uploaded_csv = st.file_uploader(
+                "อัปโหลด Projection CSV (Solio / FPL Review)",
+                type=["csv"],
+                help="รองรับคอลัมน์ ID/Name และ {GW}_Pts, {GW}_xMins หรือ GW{GW}_xP",
+            )
+            if uploaded_csv is not None:
+                csv_blend_weight = st.slider(
+                    "น้ำหนักไฟล์ CSV (%)",
+                    min_value=25,
+                    max_value=100,
+                    value=70,
+                    step=5,
+                ) / 100.0
+                try:
+                    uploaded_csv.seek(0)
+                    csv_df = pd.read_csv(uploaded_csv)
+                    players, csv_stats = apply_external_csv_projections(
+                        players,
+                        csv_df.to_dict("records"),
+                        target_gws,
+                        blend_weight=csv_blend_weight,
+                    )
+                    csv_matched_count = csv_stats["matched_players"]
+                    csv_file_sig = (uploaded_csv.name, getattr(uploaded_csv, "size", 0), round(csv_blend_weight, 2))
+                    gw_str = ", ".join(map(str, csv_stats["matched_gws"])) or "-"
+                    st.caption(f"จับคู่นักเตะสำเร็จ {csv_matched_count} คน (GW {gw_str})")
+                except Exception as csv_err:
+                    st.error(f"อ่านไฟล์ CSV ไม่สำเร็จ: {csv_err}")
+
+            st.markdown("---")
+            st.caption(f"ปรับค่า xP / xMins เองเฉพาะ GW {target_gws[0]}")
+            ov_pid = st.selectbox(
+                "เลือกนักเตะ",
+                options=all_player_ids,
+                format_func=lambda pid: player_label_map[pid],
+                key="manual_ov_pid",
+            )
+            current_ov_p = next((p for p in players if p["id"] == ov_pid), None)
+            gw0_key = target_gws[0]
+            default_ov_xp = (
+                float(manual_overrides[ov_pid]["gw1_xp"])
+                if ov_pid in manual_overrides and manual_overrides[ov_pid].get("gw1_xp") is not None
+                else float(current_ov_p["xp_by_gw"].get(gw0_key, 0.0)) if current_ov_p else 0.0
+            )
+            default_ov_xm = (
+                float(manual_overrides[ov_pid]["gw1_xmins"])
+                if ov_pid in manual_overrides and manual_overrides[ov_pid].get("gw1_xmins") is not None
+                else float(current_ov_p["xmins_by_gw"].get(gw0_key, current_ov_p.get("xmins", 0.0))) if current_ov_p else 0.0
+            )
+            ov_xp = st.number_input("xP GW นี้", min_value=0.0, max_value=30.0, value=round(default_ov_xp, 2), step=0.25, key=f"ov_xp_{ov_pid}")
+            ov_xm = st.number_input("xMins GW นี้", min_value=0.0, max_value=90.0, value=round(default_ov_xm, 1), step=5.0, key=f"ov_xm_{ov_pid}")
+            ov_c1, ov_c2 = st.columns(2)
+            with ov_c1:
+                if st.button("บันทึกค่าปรับ", width="stretch"):
+                    manual_overrides[ov_pid] = {"gw1_xp": float(ov_xp), "gw1_xmins": float(ov_xm)}
+                    st.rerun()
+            with ov_c2:
+                if st.button("ล้างทั้งหมด", width="stretch"):
+                    st.session_state["manual_xp_overrides"] = {}
+                    st.rerun()
+
+            if manual_overrides:
+                players = apply_manual_player_overrides(players, manual_overrides, target_gws)
+                ov_names = [
+                    next((p["web_name"] for p in players if p["id"] == pid), str(pid))
+                    for pid in manual_overrides
+                ]
+                st.caption(f"ปรับค่าเองแล้ว ({len(ov_names)} คน): {', '.join(ov_names)}")
+
+    if csv_matched_count > 0 or manual_overrides:
+        my_squad = [p for p in players if p["id"] in my_team_ids]
+        squad_value = sum(p["sell_price"] for p in my_squad)
+
+    override_sig = (
+        csv_file_sig,
+        tuple(sorted((int(k), v.get("gw1_xp"), v.get("gw1_xmins")) for k, v in manual_overrides.items())),
+    )
+
     # 3. กลยุทธ์ชิป
     next_gw = target_gws[0]
     with chip_box:
@@ -307,6 +442,8 @@ try:
                 forced_chip=forced_chip,
                 no_transfer_last_gws=no_tr_last_val,
                 num_alternatives=num_alternatives_slider,
+                eo_dict=active_eo_dict,
+                strategy_mode=strategy_mode,
             )
         except ValueError as solve_err:
             st.error(f"ไม่สามารถจัดทีมตามเงื่อนไขที่เลือกได้: {solve_err}")
@@ -378,6 +515,13 @@ try:
             pref_parts.append(f"Lock รายคน: {len(locked_ids)} คน")
         if banned_ids:
             pref_parts.append(f"Ban รายคน: {len(banned_ids)} คน")
+        if strategy_mode != "balanced" and active_eo_dict:
+            mode_name = "Chase (ไล่แซง)" if strategy_mode == "chase" else "Shield (รักษาอันดับ)"
+            pref_parts.append(f"โหมด EO: {mode_name}")
+        if csv_matched_count > 0:
+            pref_parts.append(f"CSV Blend: {csv_matched_count} คน")
+        if manual_overrides:
+            pref_parts.append(f"Manual Override: {len(manual_overrides)} คน")
 
         if pref_parts:
             st.info("เงื่อนไขที่ใช้งาน: " + " | ".join(pref_parts))
@@ -425,6 +569,83 @@ try:
                 render_pitch_view(plan, locked_ids)
 
         render_section_divider()
+        with st.expander("จำลองกลยุทธ์ & จุดแซงอันดับ (ประคอง vs ยอม Hit vs Wildcard)", expanded=False):
+            st.caption(
+                f"เปรียบเทียบคะแนนสุทธิสะสม (หลังหักแต้มลบ) ตลอด {len(target_gws)} สัปดาห์ เพื่อให้เห็นชัดว่าแผนยอมเสีย Hit หรือ Wildcard เริ่มแซงแผนประคองใน GW ไหน"
+            )
+            run_strat_clicked = st.button("จำลองเทียบทุกกลยุทธ์", type="primary", width="stretch")
+
+            strat_context_key = (
+                int(input_team_id),
+                round(float(custom_bank), 1),
+                int(custom_ft),
+                tuple(target_gws),
+                tuple(sorted(locked_ids)),
+                tuple(sorted(banned_ids)),
+                int(no_tr_last_val),
+                strategy_mode,
+                int(eo_league_id),
+                override_sig,
+                bool(chips_available.get("WC", False)),
+            )
+
+            if run_strat_clicked:
+                with st.spinner("กำลังจำลองเปรียบเทียบกลยุทธ์ทั้งหมด..."):
+                    strat_results = compare_transfer_strategies(
+                        players=players,
+                        my_player_ids=my_team_ids,
+                        bank=custom_bank,
+                        initial_ft=custom_ft,
+                        target_gws=target_gws,
+                        chips_available=chips_available,
+                        locked_player_ids=locked_ids,
+                        banned_player_ids=banned_ids,
+                        dgw_bgw_info=dgw_bgw_info,
+                        no_transfer_last_gws=no_tr_last_val,
+                        eo_dict=active_eo_dict,
+                        strategy_mode=strategy_mode,
+                    )
+                    st.session_state["strategy_sim_cache"] = {
+                        "key": strat_context_key,
+                        "result": strat_results,
+                    }
+
+            cached_strat = st.session_state.get("strategy_sim_cache")
+            if cached_strat and cached_strat.get("key") == strat_context_key:
+                strat_results = cached_strat["result"]
+                if not strat_results:
+                    st.warning("ไม่สามารถจำลองกลยุทธ์ได้ภายใต้เงื่อนไข Lock/Ban ปัจจุบัน")
+                else:
+                    best_strat = max(strat_results, key=lambda r: r["total_xp"])
+                    if best_strat["key"] != "safe_0hit" and best_strat["net_gain_vs_safe"] > 0.05:
+                        be_text = f"GW {best_strat['break_even_gw']}" if best_strat["break_even_gw"] else "-"
+                        st.success(
+                            f"กลยุทธ์ที่ได้แต้มสุทธิสูงสุดคือ **{best_strat['label']}** "
+                            f"(นำแผนประคอง **{best_strat['net_gain_vs_safe']:+.1f} xP** · เริ่มแซงใน **{be_text}**)"
+                        )
+                    else:
+                        st.info("แผน **ประคองทีม (0 Hits)** ยังให้คะแนนสุทธิคุ้มค่าที่สุดในช่วง Horizon นี้ — แนะนำไม่รีบเสีย Hit")
+
+                    chart_data = {
+                        r["label"]: r["cumulative_xp"]
+                        for r in strat_results
+                    }
+                    chart_df = pd.DataFrame(chart_data, index=[f"GW {gw}" for gw in target_gws])
+                    st.line_chart(chart_df, width="stretch")
+
+                    strat_rows = [
+                        {
+                            "กลยุทธ์": r["label"],
+                            "แผน GW แรก": r["gw1_summary"],
+                            "Hits รวม": r["total_hits"],
+                            "แต้มสุทธิรวม (xP)": r["total_xp"],
+                            "ส่วนต่าง vs ประคอง": f"{r['net_gain_vs_safe']:+.2f}",
+                            "เริ่มแซงใน GW": f"GW {r['break_even_gw']}" if r["break_even_gw"] else ("ฐานเทียบ" if r["key"] == "safe_0hit" else "ยังไม่แซง"),
+                        }
+                        for r in strat_results
+                    ]
+                    st.dataframe(pd.DataFrame(strat_rows), hide_index=True, width="stretch")
+
         with st.expander("ทดสอบความเสถียรของแผน (Sensitivity / Robustness Check)", expanded=False):
             st.caption(
                 "จำลองความผันผวนของ xP ตามโอกาสลงสนาม (xMins) หลายรอบ เพื่อดูว่าแผนการย้ายตัวและกัปตันใดชนะบ่อยที่สุด ลดโอกาส Overfit กับตัวเลขคาดการณ์ชุดเดียว"
@@ -448,6 +669,9 @@ try:
                 tuple(sorted(allowed_chips_list)),
                 forced_chip,
                 int(no_tr_last_val),
+                strategy_mode,
+                int(eo_league_id),
+                override_sig,
                 int(sim_runs),
                 float(sim_noise),
             )
@@ -472,6 +696,8 @@ try:
                         no_transfer_last_gws=no_tr_last_val,
                         num_runs=sim_runs,
                         noise_strength=sim_noise,
+                        eo_dict=active_eo_dict,
+                        strategy_mode=strategy_mode,
                         progress_callback=lambda done, total: progress_bar.progress(
                             done / total, text=f"จำลองรอบที่ {done}/{total}..."
                         ),
