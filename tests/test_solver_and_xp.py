@@ -932,6 +932,79 @@ class TestOptimizerPreferencesAndRealism(unittest.TestCase):
         self.assertEqual(updated[0]["xmins"], 60.0)
         self.assertEqual(updated[0]["xmins_by_gw"][10], 60.0)
 
+    def test_chase_mode_flips_close_captain_to_differential(self):
+        players, my_ids = _build_base_universe(gws=(10,))
+        for p in players:
+            if p["in_initial_team"] == 0:
+                p["xp_by_gw"] = {10: 0.0}
+            elif p["id"] == 13:
+                p["xp_by_gw"] = {10: 7.3}
+            elif p["id"] == 14:
+                p["xp_by_gw"] = {10: 6.9}
+            else:
+                p["xp_by_gw"] = {10: 3.0}
+
+        eo_dict = {
+            13: {"eo_pct": 150.0, "ownership_pct": 85.0, "captain_pct": 65.0},
+            14: {"eo_pct": 10.0, "ownership_pct": 10.0, "captain_pct": 0.0},
+        }
+        common = dict(
+            players=players,
+            my_player_ids=my_ids,
+            bank=0.0,
+            initial_ft=1,
+            target_gws=[10],
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            enable_chips=False,
+            max_hits_per_gw=0,
+            eo_dict=eo_dict,
+        )
+        balanced_plans = solve_multi_period_fpl(strategy_mode="balanced", **common)
+        shield_plans = solve_multi_period_fpl(strategy_mode="shield", **common)
+        chase_plans = solve_multi_period_fpl(strategy_mode="chase", **common)
+
+        self.assertEqual(balanced_plans[0]["captain"]["id"], 13)
+        self.assertEqual(shield_plans[0]["captain"]["id"], 13)
+        self.assertEqual(chase_plans[0]["captain"]["id"], 14)
+
+    def test_compare_transfer_strategies_forces_real_gw1_hits_without_phantom_hits(self):
+        gws = (10, 11, 12, 13, 14)
+        players, my_ids = _build_base_universe(gws=gws)
+        for p in players:
+            if p["in_initial_team"] == 1:
+                p["xp_by_gw"] = {gw: 5.0 for gw in gws}
+            else:
+                p["xp_by_gw"] = {gw: 5.2 for gw in gws}
+
+        eo_dict = {
+            p["id"]: {"eo_pct": 50.0 if p["in_initial_team"] == 1 else 10.0, "ownership_pct": 25.0, "captain_pct": 5.0}
+            for p in players
+        }
+        results = compare_transfer_strategies(
+            players=players,
+            my_player_ids=my_ids,
+            bank=2.0,
+            initial_ft=1,
+            target_gws=list(gws),
+            chips_available={"TC": False, "BB": False, "WC": False, "FH": False},
+            no_transfer_last_gws=1,
+            eo_dict=eo_dict,
+            strategy_mode="balanced",
+        )
+        by_key = {r["key"]: r for r in results}
+        self.assertEqual(set(by_key.keys()), {"safe_0hit", "hit_1", "hit_2"})
+
+        self.assertEqual(by_key["safe_0hit"]["gw1_hits"], 0)
+        self.assertEqual(by_key["hit_1"]["gw1_hits"], 1)
+        self.assertEqual(len(by_key["hit_1"]["plans"][0]["transfers_in"]), 2)
+        self.assertEqual(by_key["hit_2"]["gw1_hits"], 2)
+        self.assertEqual(len(by_key["hit_2"]["plans"][0]["transfers_in"]), 3)
+
+        for r in results:
+            self.assertTrue(r["gw1_captain"])
+            self.assertIsNotNone(r["gw1_avg_eo"])
+            self.assertIn("EO", r["gw1_captain"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,7 @@ def filter_candidate_pool(
     locked_player_ids: list = None,
     banned_player_ids: list = None,
     max_per_pos: tuple = (12, 35, 45, 25),
+    target_gws: list = None,
 ) -> list:
     locked_set = set(locked_player_ids or [])
     banned_set = set(banned_player_ids or []) - locked_set
@@ -76,7 +77,11 @@ def filter_candidate_pool(
     pos_limits = {1: max_per_pos[0], 2: max_per_pos[1], 3: max_per_pos[2], 4: max_per_pos[3]}
 
     def _score_key(p: dict) -> float:
-        total_xp = sum(p["xp_by_gw"].values()) if p.get("xp_by_gw") else 0.0
+        xp_map = p.get("xp_by_gw") or {}
+        if target_gws:
+            total_xp = sum(xp_map.get(gw, 0.0) for gw in target_gws)
+        else:
+            total_xp = sum(xp_map.values()) if xp_map else 0.0
         return total_xp + (p.get("form", 0.0) * 0.5)
 
     for pos, cands in candidates_by_pos.items():
@@ -117,6 +122,7 @@ def solve_multi_period_fpl(
     eo_dict: dict = None,
     strategy_mode: str = "balanced",
     hit_penalty: float = None,
+    exact_hits_gw1: int = None,
 ):
     """คำนวณแผนที่ดีที่สุดเพียง 1 แผน (คง signature เดิมเพื่อ backward-compatibility)"""
     alternatives = solve_multi_period_fpl_alternatives(
@@ -138,6 +144,7 @@ def solve_multi_period_fpl(
         eo_dict=eo_dict,
         strategy_mode=strategy_mode,
         hit_penalty=hit_penalty,
+        exact_hits_gw1=exact_hits_gw1,
     )
     return alternatives[0]["plans"]
 
@@ -158,11 +165,12 @@ def solve_multi_period_fpl_alternatives(
     forced_chip: str = None,
     no_transfer_last_gws: int = 0,
     num_alternatives: int = 1,
-    gap_rel: float = 0.01,
+    gap_rel: float = 0.002,
     time_limit: int = 20,
     eo_dict: dict = None,
     strategy_mode: str = "balanced",
     hit_penalty: float = None,
+    exact_hits_gw1: int = None,
 ) -> list[dict]:
     locked_ids = set(locked_player_ids or [])
     my_set = set(my_player_ids)
@@ -172,6 +180,7 @@ def solve_multi_period_fpl_alternatives(
         my_player_ids,
         locked_player_ids=locked_ids,
         banned_player_ids=banned_player_ids,
+        target_gws=target_gws,
     )
     print(f"[4/4] กำลังประมวลผล Multi-GW (Pool: {len(filtered_players)} คน | DGW Trigger: Active)...")
 
@@ -348,8 +357,8 @@ def solve_multi_period_fpl_alternatives(
             gw_points += pulp.lpSum([tc_active[(p["id"], gw)] * p["xp_by_gw"][gw] for p in filtered_players])
 
         # --- EO-Aware Objective (โหมด Chase ไล่แซง / Shield รักษาอันดับ) ---
-        if eo_dict and strategy_mode in ("chase", "shield") and idx <= 1:
-            eo_decay = 1.0 if idx == 0 else 0.5
+        if eo_dict and strategy_mode in ("chase", "shield") and idx <= 2:
+            eo_decay = (1.0, 0.6, 0.3)[idx]
             eo_bonus_terms = []
             for p in filtered_players:
                 pid = p["id"]
@@ -358,19 +367,19 @@ def solve_multi_period_fpl_alternatives(
                 if strategy_mode == "chase":
                     if xp_val >= 3.5:
                         eo_bonus_terms.append(
-                            eo_decay * 0.14 * (1.0 - min(1.0, eo_frac)) * xp_val * start_vars[(pid, gw)]
+                            eo_decay * 0.25 * (0.6 - min(1.5, eo_frac)) * xp_val * start_vars[(pid, gw)]
                         )
-                    if xp_val >= 5.0:
+                    if xp_val >= 4.5:
                         eo_bonus_terms.append(
-                            eo_decay * 0.10 * max(0.0, 1.0 - eo_frac) * xp_val * cap_vars[(pid, gw)]
+                            eo_decay * 0.22 * (0.8 - min(2.0, eo_frac)) * xp_val * cap_vars[(pid, gw)]
                         )
                 elif strategy_mode == "shield":
-                    if eo_frac >= 0.40 and xp_val > 0.0:
+                    if eo_frac >= 0.30 and xp_val >= 2.5:
                         eo_bonus_terms.append(
-                            eo_decay * 0.12 * min(1.5, eo_frac) * xp_val * start_vars[(pid, gw)]
+                            eo_decay * 0.22 * min(1.8, eo_frac) * xp_val * start_vars[(pid, gw)]
                         )
                         eo_bonus_terms.append(
-                            eo_decay * 0.08 * min(1.5, eo_frac) * xp_val * cap_vars[(pid, gw)]
+                            eo_decay * 0.20 * min(2.0, eo_frac) * xp_val * cap_vars[(pid, gw)]
                         )
             if eo_bonus_terms:
                 gw_points += pulp.lpSum(eo_bonus_terms)
@@ -585,6 +594,11 @@ def solve_multi_period_fpl_alternatives(
         prob += hits_vars[gw] >= tr_count_vars[gw] - ft_vars[idx]
         if max_hits_per_gw is not None:
             prob += hits_vars[gw] <= max_hits_per_gw
+        if idx == 0 and exact_hits_gw1 is not None:
+            req_hits = int(exact_hits_gw1)
+            prob += hits_vars[gw] == req_hits
+            if req_hits > 0:
+                prob += tr_count_vars[gw] == clamped_initial_ft + req_hits
 
         big_m = 20
         raw_next_ft = ft_vars[idx] - tr_count_vars[gw] + 1 - is_wc - is_fh
@@ -871,6 +885,7 @@ def run_sensitivity_analysis(
         my_player_ids,
         locked_player_ids=locked_ids,
         banned_player_ids=banned_player_ids,
+        target_gws=target_gws,
     )
 
     total_runs = max(1, int(num_runs or 1))
@@ -904,7 +919,7 @@ def run_sensitivity_analysis(
                 forced_chip=forced_chip,
                 no_transfer_last_gws=no_transfer_last_gws,
                 num_alternatives=1,
-                gap_rel=0.02,
+                gap_rel=0.01,
                 time_limit=8,
                 eo_dict=eo_dict,
                 strategy_mode=strategy_mode,
@@ -1000,30 +1015,59 @@ def compare_transfer_strategies(
         my_player_ids,
         locked_player_ids=locked_ids,
         banned_player_ids=banned_player_ids,
+        target_gws=target_gws,
     )
 
     scenarios = [
         (
             "safe_0hit",
             "ประคองทีม (0 Hits)",
-            {"enable_chips": False, "max_hits_per_gw": 0, "hit_penalty": None, "allowed_chips": [], "forced_chip": None},
+            {
+                "enable_chips": False,
+                "max_hits_per_gw": 0,
+                "exact_hits_gw1": None,
+                "hit_penalty": None,
+                "allowed_chips": [],
+                "forced_chip": None,
+            },
         ),
         (
             "hit_1",
-            "รุกเบา (ยอม -4 สูงสุด 1 Hit/GW)",
-            {"enable_chips": False, "max_hits_per_gw": 1, "hit_penalty": HIT_PENALTY_COST, "allowed_chips": [], "forced_chip": None},
+            "ยอม -4 ใน GW แรก (1 Hit)",
+            {
+                "enable_chips": False,
+                "max_hits_per_gw": 1,
+                "exact_hits_gw1": 1,
+                "hit_penalty": HIT_PENALTY_COST,
+                "allowed_chips": [],
+                "forced_chip": None,
+            },
         ),
         (
             "hit_2",
-            "ระเบิดทีม (ยอม -8 สูงสุด 2 Hits/GW)",
-            {"enable_chips": False, "max_hits_per_gw": 2, "hit_penalty": HIT_PENALTY_COST, "allowed_chips": [], "forced_chip": None},
+            "ระเบิดทีม -8 ใน GW แรก (2 Hits)",
+            {
+                "enable_chips": False,
+                "max_hits_per_gw": 2,
+                "exact_hits_gw1": 2,
+                "hit_penalty": HIT_PENALTY_COST,
+                "allowed_chips": [],
+                "forced_chip": None,
+            },
         ),
     ]
     if chips_available.get("WC", False):
         scenarios.append((
             "wc_now",
             f"Wildcard ทันที (GW {target_gws[0]})",
-            {"enable_chips": True, "max_hits_per_gw": 0, "hit_penalty": None, "allowed_chips": ["WC"], "forced_chip": "WC"},
+            {
+                "enable_chips": True,
+                "max_hits_per_gw": 0,
+                "exact_hits_gw1": None,
+                "hit_penalty": None,
+                "allowed_chips": ["WC"],
+                "forced_chip": "WC",
+            },
         ))
 
     raw_results = []
@@ -1045,11 +1089,12 @@ def compare_transfer_strategies(
                 forced_chip=cfg["forced_chip"],
                 no_transfer_last_gws=no_transfer_last_gws,
                 num_alternatives=1,
-                gap_rel=0.015,
-                time_limit=10,
+                gap_rel=0.002,
+                time_limit=12,
                 eo_dict=eo_dict,
                 strategy_mode=strategy_mode,
                 hit_penalty=cfg["hit_penalty"],
+                exact_hits_gw1=cfg["exact_hits_gw1"],
             )
         except ValueError:
             continue
@@ -1067,10 +1112,26 @@ def compare_transfer_strategies(
         if p0["hits"] > 0 and f"(-{p0['hits'] * 4})" not in summary:
             summary += f" (-{p0['hits'] * 4})"
 
+        cap = p0["captain"]
+        if eo_dict:
+            cap_eo = float(eo_dict.get(cap["id"], {}).get("eo_pct", 0.0))
+            gw1_captain = f"{cap['web_name']} ({cap['team']} · EO {cap_eo:.0f}%)"
+            gw1_avg_eo = round(
+                sum(float(eo_dict.get(sp["id"], {}).get("eo_pct", 0.0)) for sp in p0["starters"])
+                / max(1, len(p0["starters"])),
+                1,
+            )
+        else:
+            gw1_captain = f"{cap['web_name']} ({cap['team']})"
+            gw1_avg_eo = None
+
         raw_results.append({
             "key": key,
             "label": label,
             "gw1_summary": summary,
+            "gw1_hits": int(p0["hits"]),
+            "gw1_captain": gw1_captain,
+            "gw1_avg_eo": gw1_avg_eo,
             "total_hits": sum(int(pl["hits"]) for pl in plans),
             "gw_xps": gw_xps,
             "cumulative_xp": cum_xp,

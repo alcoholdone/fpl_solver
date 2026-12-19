@@ -149,18 +149,24 @@ if input_team_id <= 0:
 
 try:
     with st.spinner("กำลังโหลดข้อมูลตลาดนักเตะและคำนวณ xP..."):
-        global_market = load_global_market(horizon_slider)
+        global_market = load_global_market(5)
     with st.spinner(f"กำลังดึงข้อมูลทีม (ID: {input_team_id})..."):
         (
             players,
             my_team_ids,
             bank,
             initial_ft,
-            target_gws,
+            all_target_gws,
             chips_available,
             deadline_info,
-            dgw_bgw_info,
+            all_dgw_bgw_info,
         ) = load_user_squad(input_team_id, global_market)
+
+    target_gws = all_target_gws[:horizon_slider]
+    dgw_bgw_info = {
+        gw: all_dgw_bgw_info.get(gw, {"dgw": [], "bgw": []})
+        for gw in target_gws
+    }
 
     my_squad = [p for p in players if p["id"] in my_team_ids]
     squad_value = sum(p["sell_price"] for p in my_squad)
@@ -300,7 +306,7 @@ try:
                     players, csv_stats = apply_external_csv_projections(
                         players,
                         csv_df.to_dict("records"),
-                        target_gws,
+                        all_target_gws,
                         blend_weight=csv_blend_weight,
                     )
                     csv_matched_count = csv_stats["matched_players"]
@@ -343,7 +349,7 @@ try:
                     st.rerun()
 
             if manual_overrides:
-                players = apply_manual_player_overrides(players, manual_overrides, target_gws)
+                players = apply_manual_player_overrides(players, manual_overrides, all_target_gws)
                 ov_names = [
                     next((p["web_name"] for p in players if p["id"] == pid), str(pid))
                     for pid in manual_overrides
@@ -570,19 +576,45 @@ try:
 
         render_section_divider()
         with st.expander("จำลองกลยุทธ์ & จุดแซงอันดับ (ประคอง vs ยอม Hit vs Wildcard)", expanded=False):
+            sim_horizon_options = [h for h in (3, 4, 5) if h <= len(all_target_gws)] or [len(all_target_gws)]
+            strat_ctrl1, strat_ctrl2 = st.columns([2, 2], vertical_alignment="bottom")
+            with strat_ctrl1:
+                sim_horizon = st.radio(
+                    "จำนวนสัปดาห์ที่ใช้จำลองจุดแซง (GW)",
+                    options=sim_horizon_options,
+                    index=len(sim_horizon_options) - 1,
+                    horizontal=True,
+                    key="strat_sim_horizon",
+                )
+            with strat_ctrl2:
+                run_strat_clicked = st.button("จำลองเทียบทุกกลยุทธ์", type="primary", width="stretch")
+
+            sim_gws = all_target_gws[:sim_horizon]
+            sim_dgw_bgw = {
+                gw: all_dgw_bgw_info.get(gw, {"dgw": [], "bgw": []})
+                for gw in sim_gws
+            }
+            sim_no_tr_last = 1 if (no_tr_last_gw and len(sim_gws) >= 3) else 0
+
+            if strategy_mode == "chase" and active_eo_dict:
+                eo_mode_caption = "Chase (ไล่แซง · Differential)"
+            elif strategy_mode == "shield" and active_eo_dict:
+                eo_mode_caption = "Shield (รักษาอันดับ · EO สูง)"
+            else:
+                eo_mode_caption = "Balanced (เน้น xP สูงสุด)"
+
             st.caption(
-                f"เปรียบเทียบคะแนนสุทธิสะสม (หลังหักแต้มลบ) ตลอด {len(target_gws)} สัปดาห์ เพื่อให้เห็นชัดว่าแผนยอมเสีย Hit หรือ Wildcard เริ่มแซงแผนประคองใน GW ไหน"
+                f"เปรียบเทียบคะแนนสุทธิสะสม (บังคับลอง -4 และ -8 ใน GW แรกจริง) ตลอด {len(sim_gws)} สัปดาห์ (GW {sim_gws[0]}–{sim_gws[-1]}) · โหมดปัจจุบัน: **{eo_mode_caption}**"
             )
-            run_strat_clicked = st.button("จำลองเทียบทุกกลยุทธ์", type="primary", width="stretch")
 
             strat_context_key = (
                 int(input_team_id),
                 round(float(custom_bank), 1),
                 int(custom_ft),
-                tuple(target_gws),
+                tuple(sim_gws),
                 tuple(sorted(locked_ids)),
                 tuple(sorted(banned_ids)),
-                int(no_tr_last_val),
+                int(sim_no_tr_last),
                 strategy_mode,
                 int(eo_league_id),
                 override_sig,
@@ -596,12 +628,12 @@ try:
                         my_player_ids=my_team_ids,
                         bank=custom_bank,
                         initial_ft=custom_ft,
-                        target_gws=target_gws,
+                        target_gws=sim_gws,
                         chips_available=chips_available,
                         locked_player_ids=locked_ids,
                         banned_player_ids=banned_ids,
-                        dgw_bgw_info=dgw_bgw_info,
-                        no_transfer_last_gws=no_tr_last_val,
+                        dgw_bgw_info=sim_dgw_bgw,
+                        no_transfer_last_gws=sim_no_tr_last,
                         eo_dict=active_eo_dict,
                         strategy_mode=strategy_mode,
                     )
@@ -630,20 +662,27 @@ try:
                         r["label"]: r["cumulative_xp"]
                         for r in strat_results
                     }
-                    chart_df = pd.DataFrame(chart_data, index=[f"GW {gw}" for gw in target_gws])
+                    chart_df = pd.DataFrame(chart_data, index=[f"GW {gw}" for gw in sim_gws])
                     st.line_chart(chart_df, width="stretch")
 
-                    strat_rows = [
-                        {
+                    strat_rows = []
+                    for r in strat_results:
+                        row = {
                             "กลยุทธ์": r["label"],
                             "แผน GW แรก": r["gw1_summary"],
+                            "กัปตัน GW1": r["gw1_captain"],
+                        }
+                        if active_eo_dict:
+                            row["EO เฉลี่ยตัวจริง"] = (
+                                f"{r['gw1_avg_eo']:.1f}%" if r.get("gw1_avg_eo") is not None else "-"
+                            )
+                        row.update({
                             "Hits รวม": r["total_hits"],
                             "แต้มสุทธิรวม (xP)": r["total_xp"],
                             "ส่วนต่าง vs ประคอง": f"{r['net_gain_vs_safe']:+.2f}",
                             "เริ่มแซงใน GW": f"GW {r['break_even_gw']}" if r["break_even_gw"] else ("ฐานเทียบ" if r["key"] == "safe_0hit" else "ยังไม่แซง"),
-                        }
-                        for r in strat_results
-                    ]
+                        })
+                        strat_rows.append(row)
                     st.dataframe(pd.DataFrame(strat_rows), hide_index=True, width="stretch")
 
         with st.expander("ทดสอบความเสถียรของแผน (Sensitivity / Robustness Check)", expanded=False):
